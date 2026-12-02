@@ -78,6 +78,26 @@ def test_enhance_face_blends_only_around_the_face():
     assert frame[200:260, 300:340].mean() > orig[200:260, 300:340].mean() + 20  # face area brightened
 
 
+def test_latest_frame_skips_stale_frames():
+    import time
+
+    class FastCam:  # produces frame numbers much faster than the consumer reads
+        n = 0
+
+        def read(self):
+            time.sleep(0.002)
+            FastCam.n += 1
+            return True, FastCam.n
+
+    r = app.LatestFrame(FastCam())
+    first = r.get()
+    time.sleep(0.2)  # slow consumer
+    second = r.get()
+    r.stop()
+    assert second - first > 20  # a queue would have returned first + 1
+    assert app.LatestFrame(type("Dead", (), {"read": lambda s: (False, None)})()).get(0.05) is None
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)

@@ -155,6 +155,38 @@ def load_face_set(folder, analyser):
 
 
 # ---------- Engine ----------
+class LatestFrame:
+    """Reads the camera in its own thread so processing always gets the newest frame, never a stale queued one."""
+
+    def __init__(self, cap):
+        self.cap, self.frame = cap, None
+        self.lock, self.new, self.stopped = threading.Lock(), threading.Event(), False
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while not self.stopped:
+            ok, f = self.cap.read()
+            if not ok:
+                time.sleep(0.005)
+                continue
+            with self.lock:
+                self.frame = f
+            self.new.set()
+
+    def get(self, timeout=1.0):
+        """Newest frame, waiting for one if it was already handed out; None on timeout."""
+        if not self.new.wait(timeout):
+            return None
+        with self.lock:
+            self.new.clear()
+            return self.frame
+
+    def stop(self):
+        self.stopped = True
+        self.thread.join(timeout=1)
+
+
 class Engine:
     def __init__(self, cam_index, source, status, cfg):
         self.cam_index, self.source, self.status = cam_index, source, status
@@ -191,12 +223,14 @@ class Engine:
             cap.release()
             self.status("Virtual Camera failed. Open OBS, click Start Virtual Camera once, click Stop, close OBS, retry. See README.")
             return
-        last_good, last_good_t, ticks = None, 0.0, []
+        last_good, last_good_t, ticks, ms = None, 0.0, [], 0.0
+        reader = LatestFrame(cap)
         try:
             while not self.stop.is_set():
-                ok, frame = cap.read()
-                if not ok:
+                frame = reader.get()
+                if frame is None:
                     continue
+                t0 = time.perf_counter()
                 w, h = parse_size(SIZES[size_i])
                 if frame.shape[1] != w:  # camera ignored the requested size
                     frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
@@ -205,11 +239,12 @@ class Engine:
                     last_good, last_good_t = swapped, time.time()
                 cam.send(out)
                 self.preview_frame = out if self.cfg["preview"] else None
+                ms = 0.9 * ms + 0.1 * (time.perf_counter() - t0) * 1000 if ms else (time.perf_counter() - t0) * 1000
                 ticks = (ticks + [time.time()])[-30:]
                 fps = (len(ticks) - 1) / (ticks[-1] - ticks[0]) if len(ticks) > 1 else 30
                 mode = "RAW" if self.raw_on else "swap" if self.swap_on else "BLACK"
                 note = "  (enhancer on but models/GFPGANv1.4.onnx is missing)" if self.cfg["enhance"] and not self.enhancer else ""
-                self.status(f"{mode}  {fps:.0f} fps  {w}x{h}{note}")
+                self.status(f"{mode}  {fps:.0f} fps  {ms:.0f} ms/frame  {w}x{h}{note}")
                 if self.cfg["auto_downscale"] and len(ticks) == 30 and fps < MIN_FPS and size_i + 1 < len(SIZES):
                     size_i += 1
                     cam.close()
@@ -217,6 +252,7 @@ class Engine:
                     ticks = []
         finally:
             self.preview_frame = None
+            reader.stop()
             cap.release()
             cam.close()
 
