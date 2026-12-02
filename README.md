@@ -23,6 +23,8 @@ OBS's camera driver is not registered yet. Open OBS once, click **Start Virtual 
 
 The **Settings** tab (saved in `settings.json`): resolution, auto-lower resolution below 15 fps, how long to hold the last frame when the face is lost, what to send after that (`raw` = your real face, `black` = hide it), detection size (bigger finds turned faces better but is slower), hotkeys, and the preview. Resolution and detection size apply on the next Start.
 
+**Face enhancer (optional):** much sharper face, but it uses a lot of GPU and lowers fps. Put `GFPGANv1.4.onnx` into `models` (find it yourself, like `inswapper_128.onnx`; it is not bundled), restart the app, then tick **Face enhancer** in Settings. Use **Enhancer strength** to blend it in (0.6-0.9 looks natural). While it is on, plain sharpening is skipped. If it is ticked but the file is missing, the status line says so.
+
 Picture quality: pick 1920x1080 if your camera and PC keep up (the app lowers it by itself below 15 fps). The swap model works at 128 px, so the face is softer than the rest; **Face sharpening** adds back some crispness (raise it for more, 0 turns it off; too high looks crunchy).
 
 ## Tests

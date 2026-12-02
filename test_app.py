@@ -41,6 +41,43 @@ def test_sharpen_region_only_touches_box_and_off_is_noop():
     assert (img[:10] == orig[:10]).all() and (img[:, :10] == orig[:, :10]).all()
 
 
+class IdentitySession:  # stands in for GFPGAN: returns its input unchanged
+    def get_inputs(self):
+        return [type("I", (), {"name": "in"})()]
+
+    def run(self, _, feeds):
+        return [feeds["in"]]
+
+
+class BrightSession(IdentitySession):  # pretends the enhancer made everything white
+    def run(self, _, feeds):
+        return [np.ones_like(feeds["in"])]
+
+
+def _gradient_frame():
+    x = np.linspace(0, 255, 640, dtype=np.uint8)
+    return np.tile(x[None, :, None], (480, 1, 3)).copy()
+
+
+def test_enhance_face_identity_model_keeps_picture_and_strength_zero_is_noop():
+    frame = _gradient_frame()
+    orig = frame.copy()
+    kps = app.FFHQ_512 * 0.5 + np.array([200, 100], np.float32)  # a 256px face placed in the frame
+    app.enhance_face(IdentitySession(), frame, kps, 0)
+    assert (frame == orig).all()
+    app.enhance_face(IdentitySession(), frame, kps, 1.0)
+    assert np.abs(frame.astype(int) - orig.astype(int)).max() <= 3  # only resampling error
+
+
+def test_enhance_face_blends_only_around_the_face():
+    frame = _gradient_frame()
+    orig = frame.copy()
+    kps = app.FFHQ_512 * 0.5 + np.array([200, 100], np.float32)
+    app.enhance_face(BrightSession(), frame, kps, 1.0)
+    assert (frame[:, :40] == orig[:, :40]).all()  # far from the face: untouched
+    assert frame[200:260, 300:340].mean() > orig[200:260, 300:340].mean() + 20  # face area brightened
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)

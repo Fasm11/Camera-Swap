@@ -23,7 +23,11 @@ from PIL import Image, ImageTk
 ROOT = Path(__file__).parent
 FACES_DIR = ROOT / "faces"
 SWAPPER_PATH = ROOT / "models" / "inswapper_128.onnx"
+ENHANCER_PATH = ROOT / "models" / "GFPGANv1.4.onnx"  # optional
 SETTINGS_PATH = ROOT / "settings.json"
+# 5 landmark positions of an FFHQ-aligned 512px face (what GFPGAN expects), as fractions of the crop
+FFHQ_512 = np.array([[0.37691676, 0.46864664], [0.62285697, 0.46912813], [0.50123859, 0.61331904],
+                     [0.39308822, 0.72541100], [0.61150205, 0.72490465]], np.float32) * 512
 MAX_PHOTOS = 10
 MIN_FPS = 15
 SIZES = ["1920x1080", "1280x720", "960x540", "640x360"]  # best to worst; auto-downscale walks down this list
@@ -37,6 +41,8 @@ DEFAULTS = {
     "lost_face": "raw",  # what to send after the grace hold: "raw" or "black"
     "det_size": 320,  # bigger finds small/turned faces better, but is slower
     "sharpen": 0.5,  # unsharp strength on the swapped face (the swap model is 128px, so it is soft); 0 = off
+    "enhance": False,  # GFPGAN face enhancer: much sharper, but costs a lot of fps. Needs ENHANCER_PATH
+    "enhance_strength": 0.8,  # 0..1 blend of enhanced face over the swapped face
     "hotkey_swap": "f9",
     "hotkey_raw": "f10",
     "preview": True,
@@ -81,6 +87,25 @@ def sharpen_region(img, bbox, amount):
         return
     roi = img[y1:y2, x1:x2]
     img[y1:y2, x1:x2] = cv2.addWeighted(roi, 1 + amount, cv2.GaussianBlur(roi, (0, 0), 2), -amount, 0)
+
+
+def enhance_face(session, img, kps, strength):
+    """Run GFPGAN on the aligned face and blend it back into img (in place, soft edges)."""
+    m = cv2.estimateAffinePartial2D(np.asarray(kps, np.float32), FFHQ_512, method=cv2.LMEDS)[0]
+    if m is None or strength <= 0:
+        return
+    h, w = img.shape[:2]
+    crop = cv2.warpAffine(img, m, (512, 512), flags=cv2.INTER_LINEAR)
+    blob = ((crop[:, :, ::-1].astype(np.float32) / 255 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+    out = session.run(None, {session.get_inputs()[0].name: blob})[0][0]
+    out = (np.clip(out.transpose(1, 2, 0), -1, 1) * 0.5 + 0.5)[:, :, ::-1] * 255  # back to BGR 0..255
+    mask = np.zeros((512, 512), np.float32)
+    mask[48:-48, 48:-48] = 1
+    mask = cv2.GaussianBlur(mask, (0, 0), 20)
+    inv = cv2.invertAffineTransform(m)
+    out = cv2.warpAffine(out.astype(np.float32), inv, (w, h))
+    alpha = cv2.warpAffine(mask, inv, (w, h))[:, :, None] * min(strength, 1.0)
+    img[:] = (img * (1 - alpha) + out * alpha).astype(np.uint8)
 
 
 # ---------- Face Set ----------
@@ -141,6 +166,8 @@ class Engine:
         self.detector = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"], providers=PROVIDERS)
         self.detector.prepare(ctx_id=0, det_size=(cfg["det_size"], cfg["det_size"]))
         self.swapper = get_model(str(SWAPPER_PATH), providers=PROVIDERS)
+        self.enhancer = (onnxruntime.InferenceSession(str(ENHANCER_PATH), providers=PROVIDERS)
+                         if ENHANCER_PATH.exists() else None)
 
     def open_cam(self, size_i):
         return pyvirtualcam.Camera(*parse_size(SIZES[size_i]), 30, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
@@ -181,7 +208,8 @@ class Engine:
                 ticks = (ticks + [time.time()])[-30:]
                 fps = (len(ticks) - 1) / (ticks[-1] - ticks[0]) if len(ticks) > 1 else 30
                 mode = "RAW" if self.raw_on else "swap" if self.swap_on else "BLACK"
-                self.status(f"{mode}  {fps:.0f} fps  {w}x{h}")
+                note = "  (enhancer on but models/GFPGANv1.4.onnx is missing)" if self.cfg["enhance"] and not self.enhancer else ""
+                self.status(f"{mode}  {fps:.0f} fps  {w}x{h}{note}")
                 if self.cfg["auto_downscale"] and len(ticks) == 30 and fps < MIN_FPS and size_i + 1 < len(SIZES):
                     size_i += 1
                     cam.close()
@@ -202,7 +230,10 @@ class Engine:
         if faces:
             biggest = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
             swapped = self.swapper.get(frame, biggest, self.source, paste_back=True)
-            sharpen_region(swapped, biggest.bbox, self.cfg["sharpen"])
+            if self.cfg["enhance"] and self.enhancer:
+                enhance_face(self.enhancer, swapped, biggest.kps, self.cfg["enhance_strength"])
+            else:
+                sharpen_region(swapped, biggest.bbox, self.cfg["sharpen"])
             return swapped, swapped
         if last_good is not None and time.time() - last_good_t < self.cfg["grace_seconds"]:
             return last_good, None
@@ -268,6 +299,8 @@ class App:
             "lost_face": tk.StringVar(value=self.cfg["lost_face"]),
             "det_size": tk.StringVar(value=str(self.cfg["det_size"])),
             "sharpen": tk.DoubleVar(value=self.cfg["sharpen"]),
+            "enhance": tk.BooleanVar(value=self.cfg["enhance"]),
+            "enhance_strength": tk.DoubleVar(value=self.cfg["enhance_strength"]),
             "hotkey_swap": tk.StringVar(value=self.cfg["hotkey_swap"]),
             "hotkey_raw": tk.StringVar(value=self.cfg["hotkey_raw"]),
             "preview": tk.BooleanVar(value=self.cfg["preview"]),
@@ -280,6 +313,8 @@ class App:
             ("When face stays lost", ttk.Combobox(f, textvariable=v["lost_face"], values=["raw", "black"], state="readonly")),
             ("Detection size (next Start)", ttk.Combobox(f, textvariable=v["det_size"], values=["320", "480", "640"], state="readonly")),
             ("Face sharpening (0 = off)", ttk.Spinbox(f, textvariable=v["sharpen"], from_=0, to=2, increment=0.1, width=6)),
+            ("Face enhancer (slow, needs model)", ttk.Checkbutton(f, variable=v["enhance"])),
+            ("Enhancer strength (0-1)", ttk.Spinbox(f, textvariable=v["enhance_strength"], from_=0, to=1, increment=0.1, width=6)),
             ("Hotkey: swap on/off", ttk.Entry(f, textvariable=v["hotkey_swap"], width=10)),
             ("Hotkey: Raw Feed", ttk.Entry(f, textvariable=v["hotkey_raw"], width=10)),
             ("Show preview (costs some fps)", ttk.Checkbutton(f, variable=v["preview"])),
@@ -300,6 +335,8 @@ class App:
                 "lost_face": v["lost_face"].get(),
                 "det_size": int(v["det_size"].get()),
                 "sharpen": max(0.0, float(v["sharpen"].get())),
+                "enhance": v["enhance"].get(),
+                "enhance_strength": min(1.0, max(0.0, float(v["enhance_strength"].get()))),
                 "hotkey_swap": v["hotkey_swap"].get().strip().lower(),
                 "hotkey_raw": v["hotkey_raw"].get().strip().lower(),
                 "preview": v["preview"].get(),
