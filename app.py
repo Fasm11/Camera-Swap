@@ -26,7 +26,7 @@ SWAPPER_PATH = ROOT / "models" / "inswapper_128.onnx"
 SETTINGS_PATH = ROOT / "settings.json"
 MAX_PHOTOS = 10
 MIN_FPS = 15
-SIZES = ["1280x720", "960x540", "640x360"]  # best to worst; auto-downscale walks down this list
+SIZES = ["1920x1080", "1280x720", "960x540", "640x360"]  # best to worst; auto-downscale walks down this list
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 DEFAULTS = {
     "camera": 0,
@@ -36,6 +36,7 @@ DEFAULTS = {
     "grace_seconds": 0.5,  # hold last swapped frame this long when the face is lost
     "lost_face": "raw",  # what to send after the grace hold: "raw" or "black"
     "det_size": 320,  # bigger finds small/turned faces better, but is slower
+    "sharpen": 0.5,  # unsharp strength on the swapped face (the swap model is 128px, so it is soft); 0 = off
     "hotkey_swap": "f9",
     "hotkey_raw": "f10",
     "preview": True,
@@ -67,6 +68,19 @@ def save_settings(cfg, path=SETTINGS_PATH):
 def parse_size(s):
     w, h = s.split("x")
     return int(w), int(h)
+
+
+def sharpen_region(img, bbox, amount):
+    """Unsharp-mask the face box in place."""
+    if amount <= 0:
+        return
+    h, w = img.shape[:2]
+    x1, y1 = max(int(bbox[0]), 0), max(int(bbox[1]), 0)
+    x2, y2 = min(int(bbox[2]), w), min(int(bbox[3]), h)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return
+    roi = img[y1:y2, x1:x2]
+    img[y1:y2, x1:x2] = cv2.addWeighted(roi, 1 + amount, cv2.GaussianBlur(roi, (0, 0), 2), -amount, 0)
 
 
 # ---------- Face Set ----------
@@ -138,6 +152,9 @@ class Engine:
             return
         size_i = SIZES.index(self.cfg["size"]) if self.cfg["size"] in SIZES else 0
         w, h = parse_size(SIZES[size_i])
+        # MJPG: DirectShow's default (YUY2) caps most webcams at low fps above 720p
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # newest frame only, less lag
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
         cap.set(cv2.CAP_PROP_FPS, 30)
@@ -154,7 +171,8 @@ class Engine:
                 if not ok:
                     continue
                 w, h = parse_size(SIZES[size_i])
-                frame = cv2.resize(frame, (w, h))
+                if frame.shape[1] != w:  # camera ignored the requested size
+                    frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
                 out, swapped = self.process(frame, last_good, last_good_t)
                 if swapped is not None:
                     last_good, last_good_t = swapped, time.time()
@@ -184,6 +202,7 @@ class Engine:
         if faces:
             biggest = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
             swapped = self.swapper.get(frame, biggest, self.source, paste_back=True)
+            sharpen_region(swapped, biggest.bbox, self.cfg["sharpen"])
             return swapped, swapped
         if last_good is not None and time.time() - last_good_t < self.cfg["grace_seconds"]:
             return last_good, None
@@ -248,6 +267,7 @@ class App:
             "grace_seconds": tk.DoubleVar(value=self.cfg["grace_seconds"]),
             "lost_face": tk.StringVar(value=self.cfg["lost_face"]),
             "det_size": tk.StringVar(value=str(self.cfg["det_size"])),
+            "sharpen": tk.DoubleVar(value=self.cfg["sharpen"]),
             "hotkey_swap": tk.StringVar(value=self.cfg["hotkey_swap"]),
             "hotkey_raw": tk.StringVar(value=self.cfg["hotkey_raw"]),
             "preview": tk.BooleanVar(value=self.cfg["preview"]),
@@ -259,6 +279,7 @@ class App:
             ("Hold last frame when face lost (s)", ttk.Spinbox(f, textvariable=v["grace_seconds"], from_=0, to=5, increment=0.1, width=6)),
             ("When face stays lost", ttk.Combobox(f, textvariable=v["lost_face"], values=["raw", "black"], state="readonly")),
             ("Detection size (next Start)", ttk.Combobox(f, textvariable=v["det_size"], values=["320", "480", "640"], state="readonly")),
+            ("Face sharpening (0 = off)", ttk.Spinbox(f, textvariable=v["sharpen"], from_=0, to=2, increment=0.1, width=6)),
             ("Hotkey: swap on/off", ttk.Entry(f, textvariable=v["hotkey_swap"], width=10)),
             ("Hotkey: Raw Feed", ttk.Entry(f, textvariable=v["hotkey_raw"], width=10)),
             ("Show preview (costs some fps)", ttk.Checkbutton(f, variable=v["preview"])),
@@ -278,6 +299,7 @@ class App:
                 "grace_seconds": max(0.0, float(v["grace_seconds"].get())),
                 "lost_face": v["lost_face"].get(),
                 "det_size": int(v["det_size"].get()),
+                "sharpen": max(0.0, float(v["sharpen"].get())),
                 "hotkey_swap": v["hotkey_swap"].get().strip().lower(),
                 "hotkey_raw": v["hotkey_raw"].get().strip().lower(),
                 "preview": v["preview"].get(),

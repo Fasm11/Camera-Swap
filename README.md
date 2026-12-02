@@ -23,6 +23,8 @@ OBS's camera driver is not registered yet. Open OBS once, click **Start Virtual 
 
 The **Settings** tab (saved in `settings.json`): resolution, auto-lower resolution below 15 fps, how long to hold the last frame when the face is lost, what to send after that (`raw` = your real face, `black` = hide it), detection size (bigger finds turned faces better but is slower), hotkeys, and the preview. Resolution and detection size apply on the next Start.
 
+Picture quality: pick 1920x1080 if your camera and PC keep up (the app lowers it by itself below 15 fps). The swap model works at 128 px, so the face is softer than the rest; **Face sharpening** adds back some crispness (raise it for more, 0 turns it off; too high looks crunchy).
+
 ## Tests
 
 ```powershell

@@ -29,6 +29,18 @@ def test_settings_defaults_overlay_and_bad_values_ignored():
         assert app.load_settings(p) == app.DEFAULTS
 
 
+def test_sharpen_region_only_touches_box_and_off_is_noop():
+    img = np.zeros((100, 100, 3), np.uint8)
+    img[:, 50:] = 100  # a soft vertical edge inside the box
+    orig = img.copy()
+    app.sharpen_region(img, [0, 0, 0, 0], 0.5)  # tiny box: skipped
+    app.sharpen_region(img, [10, 10, 90, 90], 0)  # off
+    assert (img == orig).all()
+    app.sharpen_region(img, [10, 10, 90, 90], 1.0)
+    assert not (img[10:90, 10:90] == orig[10:90, 10:90]).all()
+    assert (img[:10] == orig[:10]).all() and (img[:, :10] == orig[:, :10]).all()
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)
