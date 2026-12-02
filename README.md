@@ -14,6 +14,10 @@ Personal use only: the insightface pretrained models are non-commercial. Only us
 
 OBS's camera driver is not registered yet. Open OBS once, click **Start Virtual Camera**, then **Stop Virtual Camera**, and close OBS completely. Run the app again. OBS must stay closed while the app runs.
 
+## Update
+
+Double-click `update.bat`. It downloads the latest version from GitHub and replaces only the code and docs. Your `models`, `faces`, `settings.json` and `run.bat` are never touched. If a new version needs new packages, it installs them for you. Close the app first, and start it again after.
+
 ## Use
 
 1. Make a folder `faces\<name>\` and put 1 to 10 photos of one person in it (front, plus sides if you have them). Each photo needs exactly one clear face.

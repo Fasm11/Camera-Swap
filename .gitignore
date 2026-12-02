@@ -5,3 +5,5 @@ faces/*
 !faces/.gitkeep
 run.bat
 settings.json
+out.txt
+err.txt
