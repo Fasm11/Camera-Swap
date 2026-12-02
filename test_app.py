@@ -2,6 +2,7 @@ import json
 import tempfile
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 import app
@@ -286,7 +287,7 @@ def test_smooth_mode_never_shows_the_real_face_before_the_first_result_then_past
     info = (np.array([[320, 230], [380, 230], [350, 260], [325, 290], [375, 290]], np.float32),
             np.array([300, 200, 400, 320], np.float32))
     e = app.Engine.__new__(app.Engine)
-    e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False, smooth_mode=True)
+    e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False, smooth_mode=True, track_motion=False)
     e.det_worker, e.swap_worker, e.source, e.enhancer = FakeWorker(), FakeWorker(), None, None
     e.raw_on, e.swap_on = False, True
     frame = np.full((720, 1280, 3), 50, np.uint8)
@@ -409,6 +410,131 @@ def test_tracking_falls_back_to_full_frame_when_face_moved_out_and_rechecks_peri
     off.last_bbox = np.array([600, 300, 700, 400], np.float32)
     off.detect(frame)
     assert off.detector.shapes == [(720, 1280)]  # tracking off: always and only full frame
+
+
+def _textured_frame(shift=(0.0, 0.0), angle=0.0, scale=1.0, size=(1280, 720)):
+    """A fixed random texture, moved by a known similarity transform: a stand-in for a face moving in the picture."""
+    base = np.random.default_rng(42).integers(0, 255, (size[1], size[0]), dtype=np.uint8)
+    base = cv2.GaussianBlur(base, (0, 0), 2.0)
+    base = cv2.normalize(base, None, 0, 255, cv2.NORM_MINMAX)
+    m = cv2.getRotationMatrix2D((640, 360), angle, scale)
+    m[:, 2] += shift
+    img = cv2.warpAffine(base, m, size, borderMode=cv2.BORDER_REFLECT)
+    return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR), m
+
+
+KPS0 = np.array([[560, 300], [720, 300], [640, 370], [575, 440], [705, 440]], np.float32)
+BOX0 = np.array([500, 230, 780, 520], np.float32)
+
+
+def test_face_tracker_follows_motion_with_subpixel_accuracy():
+    f0, _ = _textured_frame()
+    t = app.FaceTracker()
+    assert not t.active
+    t.start(f0, KPS0, BOX0)
+    assert t.active and len(t.pts) >= 8
+    worst = 0.0
+    for i in range(1, 60):  # sway 40 px side to side, up to ~6 px per frame, with a slight turn and zoom
+        ang, sc = 4 * np.sin(i / 9), 1 + 0.03 * np.sin(i / 13)
+        frame, m = _textured_frame(shift=(40 * np.sin(i / 7), 15 * np.sin(i / 11)), angle=ang, scale=sc)
+        assert t.update(frame)
+        truth = cv2.transform(KPS0.reshape(-1, 1, 2), m).reshape(-1, 2)
+        worst = max(worst, t.error(truth))
+    assert worst < 1.5  # full-frame pixels, on a 1280 px wide picture
+
+
+def test_face_tracker_is_steadier_than_noisy_detections_and_loses_track_on_a_cut():
+    rng = np.random.default_rng(1)
+    f0, _ = _textured_frame()
+    t = app.FaceTracker()
+    t.start(f0, KPS0, BOX0)
+    det_err, trk_err, trk_out = [], [], []
+    for i in range(1, 90):
+        frame, m = _textured_frame(shift=(30 * np.sin(i / 8), 0))
+        truth = cv2.transform(KPS0.reshape(-1, 1, 2), m).reshape(-1, 2)
+        assert t.update(frame)
+        if i % 3 == 0:  # a noisy detection arrives every third frame (it shares the GPU, so it is slow)
+            noisy = truth + rng.normal(0, 2.5, truth.shape).astype(np.float32)
+            t.correct(noisy, BOX0 + (truth[0] - KPS0[0]).tolist() * 2, 0.12)
+            det_err.append(np.abs(noisy - truth).mean())
+        if i > 10:
+            trk_err.append(t.error(truth))
+            trk_out.append(t.output()[0].copy())
+    assert np.mean(trk_err) < 0.6 * np.mean(det_err)  # far less error than the detector's own noise
+    other = cv2.cvtColor(np.random.default_rng(7).integers(0, 255, (720, 1280), dtype=np.uint8), cv2.COLOR_GRAY2BGR)
+    assert t.update(other) is False and not t.active  # a different picture: track lost, reset
+
+
+def test_track_info_starts_follows_and_snaps_back_to_a_far_detection():
+    e = app.Engine.__new__(app.Engine)
+    e.tracker, e.last_info = app.FaceTracker(), None
+    f0, _ = _textured_frame()
+    info = (KPS0.copy(), BOX0.copy())
+    kps, box = e.track_info(f0, info)  # first frame: starts from the detection
+    assert np.allclose(kps, KPS0, atol=0.01)
+    f1, m = _textured_frame(shift=(25, 10))
+    truth = cv2.transform(KPS0.reshape(-1, 1, 2), m).reshape(-1, 2)
+    kps, _ = e.track_info(f1, info)  # same stale detection, face has moved: the tracker follows, the detection does not drag it back
+    assert np.abs(kps - truth).mean() < 1.5
+    far = (KPS0 + 300, BOX0 + 300)  # a "detection" in a completely different place
+    kps, _ = e.track_info(f1, far)
+    assert np.allclose(kps, KPS0 + 300, atol=0.5)  # too far from the track: trust the detector
+    assert e.track_info(f1, None) is None and not e.tracker.active  # face gone: tracker reset
+
+
+def test_pacer_spaces_frames_evenly_and_never_bursts_to_catch_up():
+    clock = {"t": 100.0}
+
+    def now():  # a real clock moves on by itself; the pacer's last-milliseconds busy-wait relies on that
+        clock["t"] += 0.0001
+        return clock["t"]
+
+    p = app.Pacer(24, now=now, sleep=lambda s: clock.__setitem__("t", clock["t"] + s))
+    slots = []
+    for work in (0.005, 0.030, 0.001, 0.010):  # processing times shorter than the 41.7 ms slot
+        p.wait()
+        slots.append(clock["t"])
+        clock["t"] += work
+    gaps = np.diff(slots)
+    assert np.allclose(gaps, 1 / 24, atol=0.004)  # even, whatever the work took
+    assert p.late == 0
+    p.wait()
+    clock["t"] += 0.200  # one very slow frame (5 slots)
+    assert p.wait() is True and p.late == 1
+    first, second = clock["t"], None
+    clock["t"] += 0.001
+    p.wait()
+    second = clock["t"]
+    assert second - first >= 1 / 24 - 0.004  # after falling behind: back to normal spacing, no burst of quick frames
+
+
+def test_average_samples_cuts_detector_noise_and_ignores_a_different_face():
+    from types import SimpleNamespace
+
+    rng = np.random.default_rng(0)
+    truth_k = np.array([[100, 100], [160, 100], [130, 130], [105, 160], [155, 160]], np.float32)
+    truth_b = np.array([80, 70, 180, 190], np.float32)
+    e = app.Engine.__new__(app.Engine)
+    e.cfg = dict(app.DEFAULTS, detect_samples=3)
+    e._detect_near = lambda frame, bb: [SimpleNamespace(bbox=truth_b + rng.normal(0, 1.5, 4).astype(np.float32),
+                                                        kps=truth_k + rng.normal(0, 1.5, (5, 2)).astype(np.float32))]
+    single, averaged = [], []
+    for _ in range(200):
+        k0 = truth_k + rng.normal(0, 1.5, (5, 2)).astype(np.float32)
+        k, b = e.average_samples(None, k0, truth_b)
+        single.append(np.abs(k0 - truth_k).mean())
+        averaged.append(np.abs(k - truth_k).mean())
+    assert np.mean(averaged) < 0.8 * np.mean(single)  # three readings are steadier than one
+    other = SimpleNamespace(bbox=np.array([600, 600, 700, 700], np.float32), kps=truth_k + 500)
+    e._detect_near = lambda frame, bb: [other]  # only a different face is found nearby
+    k, b = e.average_samples(None, truth_k, truth_b)
+    assert np.allclose(k, truth_k) and np.allclose(b, truth_b)  # not mixed in
+
+
+def test_stable_preset_only_uses_real_settings_with_right_types():
+    for key, value in app.STABLE_24.items():
+        assert key in app.DEFAULTS and type(value) is type(app.DEFAULTS[key])
+    assert app.STABLE_24["fps"] == 24
 
 
 def test_preset_roundtrip_ignores_bad_keys_and_types():

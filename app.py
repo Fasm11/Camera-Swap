@@ -48,12 +48,13 @@ DEFAULTS = {
     "camera": 0,
     "face": "",
     "size": "1920x1080",
-    "fps": 60,  # camera and output frame rate (30 or 60); the camera must support it
+    "fps": 24,  # output frame rate, delivered at exactly even spacing (24, 30 or 60); 24 leaves the most ms per frame for quality
+    "detect_samples": 3,  # 1-3: landmark readings averaged per frame (more = steadier face, costs detector time in the background)
     "smooth_mode": True,  # swap model runs in the background; every frame still gets the face placed fresh (needed for 60 fps)
     "auto_downscale": True,
     "grace_seconds": 0.5,  # hold last swapped frame this long when the face is lost
     "lost_face": "raw",  # what to send after the grace hold: "raw" or "black"
-    "det_size": 320,  # bigger finds small/turned faces better, but is slower
+    "det_size": 480,  # bigger finds small/turned faces better, but is slower
     "sharpen": 0.5,  # unsharp strength on the swapped face (the swap model is 128px, so it is soft); 0 = off
     "track_face": True,  # detect only near the last face (sharper landmarks, faster); full-frame check now and then
     "presets": {},  # {face name: {look settings}}, applied when that face is picked
@@ -66,13 +67,19 @@ DEFAULTS = {
     "check_updates": True,  # ask GitHub for the latest VERSION on start (the only network call the app makes itself)
     "hotkey_next_face": "f11",
     "color_match": 0.7,  # 0..1: pull the swapped face's colours toward your live skin tone; 0 = off
+    "track_motion": True,  # smooth mode: follow the face every frame with optical flow, detections only correct drift
     "stabilize": True,  # smooth landmark jitter so the face does not shimmer
-    "stability": 0.7,  # 0..1: how hard a steady face is smoothed (higher = steadier, slightly more lag on slow moves)
+    "stability": 0.8,  # 0..1: how hard a steady face is smoothed (higher = steadier, slightly more lag on slow moves)
     "enhance": False,  # GFPGAN face enhancer: much sharper, but costs a lot of fps. Needs ENHANCER_PATH
     "enhance_strength": 0.8,  # 0..1 blend of enhanced face over the swapped face
     "hotkey_swap": "f9",
     "hotkey_raw": "f10",
     "preview": True,
+}
+
+STABLE_24 = {  # settings for the steadiest picture: even 24 fps, background swap, averaged landmarks, strong smoothing
+    "fps": 24, "smooth_mode": True, "track_motion": True, "detect_samples": 3, "det_size": 480, "stabilize": True, "stability": 0.8,
+    "track_face": True, "size": "1920x1080",
 }
 
 try:
@@ -292,6 +299,87 @@ class KpsFilter:
         return self.x.copy()
 
 
+class FaceTracker:
+    """Follows the face from frame to frame with optical flow (many small image patches on the face, fitted with one
+    rotation+scale+shift). The detector is noisy and, sharing the GPU with the swap model, answers only ~10-20 times a
+    second; flow runs on the CPU every frame and is smooth. Detections only nudge it back, so drift cannot build up.
+    Works on a ~640 px wide grey copy of the frame, so cost does not grow with resolution."""
+
+    WIDTH = 640
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.gray = self.pts = self.kps = self.box = None
+        self.scale = 1.0
+
+    @property
+    def active(self):
+        return self.gray is not None
+
+    def _grey(self, frame):
+        self.scale = frame.shape[1] / self.WIDTH
+        small = cv2.resize(frame, (self.WIDTH, max(1, int(frame.shape[0] / self.scale))), interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+    def _features(self, gray, box):
+        x1, y1, x2, y2 = (int(round(v)) for v in box)
+        mask = np.zeros(gray.shape, np.uint8)
+        mask[max(y1, 0):max(y2, 0), max(x1, 0):max(x2, 0)] = 255
+        pts = cv2.goodFeaturesToTrack(gray, maxCorners=60, qualityLevel=0.01, minDistance=4, mask=mask)
+        return pts if pts is not None else np.empty((0, 1, 2), np.float32)
+
+    def start(self, frame, kps, bbox):
+        gray = self._grey(frame)
+        box = np.asarray(bbox, np.float32) / self.scale
+        w, h = box[2] - box[0], box[3] - box[1]
+        inner = box + np.float32([0.1 * w, 0.1 * h, -0.1 * w, -0.1 * h])  # skip the edge: hair and background move differently
+        self.gray, self.kps, self.box = gray, np.asarray(kps, np.float32) / self.scale, box
+        self.pts = self._features(gray, inner)
+
+    def update(self, frame):
+        """Move the face to its place in `frame`. False (and reset) if the track is lost."""
+        gray = self._grey(frame)
+        if len(self.pts) < 8:
+            self.reset()
+            return False
+        nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.gray, gray, self.pts, None, winSize=(15, 15), maxLevel=3,
+                                              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03))
+        ok = st.ravel() == 1
+        if ok.sum() < 8:
+            self.reset()
+            return False
+        m, inliers = cv2.estimateAffinePartial2D(self.pts[ok], nxt[ok], method=cv2.RANSAC, ransacReprojThreshold=1.5)
+        if m is None or int(inliers.sum()) < 8:
+            self.reset()
+            return False
+        self.kps = cv2.transform(self.kps.reshape(-1, 1, 2), m).reshape(-1, 2)
+        corners = np.float32([[self.box[0], self.box[1]], [self.box[2], self.box[1]], [self.box[2], self.box[3]], [self.box[0], self.box[3]]])
+        moved = cv2.transform(corners.reshape(-1, 1, 2), m).reshape(-1, 2)
+        self.box = np.float32([*moved.min(0), *moved.max(0)])
+        keep = ok.copy()
+        keep[ok] = inliers.ravel() == 1
+        self.pts, self.gray = nxt[keep], gray
+        if len(self.pts) < 25:  # patches get lost over time: look for fresh ones on the face
+            fresh = self._features(gray, self.box + np.float32([0.1, 0.1, -0.1, -0.1]) * np.float32([*(self.box[2:] - self.box[:2])] * 2))
+            if len(fresh):
+                self.pts = np.concatenate([self.pts, fresh])[:80]
+        return True
+
+    def correct(self, kps, bbox, weight):
+        """Nudge toward a detection by `weight` (0..1)."""
+        self.kps += weight * (np.asarray(kps, np.float32) / self.scale - self.kps)
+        self.box += weight * (np.asarray(bbox, np.float32) / self.scale - self.box)
+
+    def error(self, kps):
+        """Mean distance between the tracked landmarks and `kps`, in full-frame pixels."""
+        return float(np.linalg.norm(self.kps * self.scale - np.asarray(kps, np.float32), axis=1).mean())
+
+    def output(self):
+        return self.kps * self.scale, self.box * self.scale
+
+
 def stability_to_cutoff(stability):
     """0 = light smoothing (4 Hz), 1 = heavy (0.6 Hz)."""
     return 4.0 * 0.15 ** min(max(stability, 0.0), 1.0)
@@ -423,6 +511,31 @@ def load_face_set(folder, analyser):
 
 
 # ---------- Engine ----------
+class Pacer:
+    """Hands out evenly spaced frame slots. Uneven delivery (10 ms, then 30 ms, then 12 ms...) looks like jitter
+    even when the average fps is fine, so each frame waits for its slot. If we fall behind we re-anchor
+    instead of sending a burst of frames to catch up."""
+
+    def __init__(self, fps, now=time.perf_counter, sleep=time.sleep):
+        self.period, self.now, self.sleep = 1.0 / fps, now, sleep
+        self.next, self.late = now(), 0
+
+    def wait(self):
+        """Block until the next slot. Returns True if we were already late for it."""
+        remaining = self.next - self.now()
+        if remaining > 0:
+            if remaining > 0.003:
+                self.sleep(remaining - 0.003)  # sleeping is imprecise: sleep most of it, then spin the last few ms
+            while self.now() < self.next:
+                pass
+        late = remaining < -0.1 * self.period  # missing the slot by a hair does not count
+        self.late += late
+        self.next += self.period
+        if self.next < self.now():  # more than a whole slot behind: restart the rhythm from here instead of bursting
+            self.next = self.now() + self.period
+        return late
+
+
 class LatestFrame:
     """Reads the camera in its own thread so processing always gets the newest frame, never a stale queued one."""
 
@@ -462,6 +575,7 @@ class Engine:
         self.swap_on, self.raw_on = True, False
         self.preview_frame, self.output_frame, self.kps_filter = None, None, KpsFilter()
         self.cm_state = {}  # colour-match stats averaged over time
+        self.tracker, self.last_info = FaceTracker(), None  # per-frame optical-flow tracking between detections
         self.last_bbox, self.since_full = None, 0
         self.stop = threading.Event()
         # detection only: the swapper needs just the landmarks
@@ -492,7 +606,7 @@ class Engine:
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # newest frame only, less lag
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-        cap.set(cv2.CAP_PROP_FPS, self.cfg["fps"])
+        cap.set(cv2.CAP_PROP_FPS, 60 if self.cfg["fps"] > 30 else 30)  # cameras rarely offer 24; we pace the output ourselves
         cam = self.try_open_cam(size_i)  # optional: the output window works without it
         last_good, last_good_t, ticks, ms, last_status = None, 0.0, [], 0.0, 0.0
         reader = LatestFrame(cap)
@@ -501,8 +615,10 @@ class Engine:
         self.swap_worker = LatestWorker(lambda img, kps, source: self.swapper.get(
             img, SimpleNamespace(kps=kps), source, paste_back=False)[0])
         self.det_worker = LatestWorker(self.find_face)
+        pacer = Pacer(self.cfg["fps"])
         try:
             while not self.stop.is_set():
+                pacer.wait()  # even frame spacing: the newest camera frame is taken at each slot
                 frame = reader.get()
                 if frame is None:
                     continue
@@ -530,7 +646,8 @@ class Engine:
                     mode = "RAW" if self.raw_on else "swap" if self.swap_on else "BLACK"
                     note = "  (enhancer on but models/GFPGANv1.4.onnx is missing)" if self.cfg["enhance"] and not self.enhancer else ""
                     note += "" if cam else "  [output window only]"
-                    self.status(f"{mode}  {fps:.0f} fps  {ms:.0f} ms/frame  {w}x{h}{note}")
+                    budget = 1000 / self.cfg["fps"]
+                    self.status(f"{mode}  {fps:.0f} fps  {ms:.0f} of {budget:.0f} ms/frame  {pacer.late} late  {w}x{h}{note}")
                 if self.cfg["auto_downscale"] and len(ticks) == 30 and fps < MIN_FPS and size_i + 1 < len(SIZES):
                     size_i += 1
                     if cam:
@@ -573,6 +690,22 @@ class Engine:
         biggest = max(full, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
         return self._detect_near(frame, biggest.bbox) or full
 
+    def average_samples(self, frame, kps, bbox):
+        """Detector noise is random per run. Detecting again on slightly shifted crops (a different sampling grid each
+        time) and averaging cuts that noise at the source. Spends spare time per frame on steadiness."""
+        bw = float(bbox[2] - bbox[0])
+        ks, bs = [kps], [bbox]
+        center = (bbox[:2] + bbox[2:]) / 2
+        for sx, sy in ((0.07, 0.04), (-0.07, -0.04))[: self.cfg["detect_samples"] - 1]:
+            faces = self._detect_near(frame, bbox + np.float32([sx * bw, sy * bw] * 2))
+            if not faces:
+                continue
+            f = min(faces, key=lambda f: np.linalg.norm((np.asarray(f.bbox[:2]) + np.asarray(f.bbox[2:])) / 2 - center))
+            if np.linalg.norm((np.asarray(f.bbox[:2]) + np.asarray(f.bbox[2:])) / 2 - center) < 0.3 * bw:  # the same face
+                ks.append(np.asarray(f.kps, np.float32))
+                bs.append(np.asarray(f.bbox, np.float32))
+        return np.mean(ks, axis=0), np.mean(bs, axis=0)
+
     def find_face(self, frame):
         """(smoothed landmarks, face box) of the biggest face, or None. Keeps the tracking state; may run in a worker thread."""
         faces = self.detect(frame)
@@ -584,10 +717,29 @@ class Engine:
         biggest = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
         bbox = np.asarray(biggest.bbox, np.float32)
         kps = np.asarray(biggest.kps, np.float32)
+        if self.cfg["track_face"] and self.cfg["detect_samples"] > 1:
+            kps, bbox = self.average_samples(frame, kps, bbox)
         self.last_bbox = bbox
         if self.cfg["stabilize"]:
             kps = self.kps_filter(kps, bbox[2] - bbox[0], time.perf_counter(), stability_to_cutoff(self.cfg["stability"]))
         return kps, bbox
+
+    def track_info(self, frame, info):
+        """Smooth-mode landmarks for THIS frame: optical-flow tracking, gently corrected by each new detection."""
+        if info is None:
+            self.tracker.reset()
+            self.last_info = None
+            return None
+        kps_d, box_d = info
+        if not self.tracker.active or not self.tracker.update(frame):
+            self.tracker.start(frame, kps_d, box_d)  # first frame of a face, or the track was lost
+        elif info is not self.last_info:  # a new detection arrived
+            if self.tracker.error(kps_d) > 0.2 * (box_d[2] - box_d[0]):  # far off: trust the detector
+                self.tracker.start(frame, kps_d, box_d)
+            else:
+                self.tracker.correct(kps_d, box_d, 0.12)
+        self.last_info = info
+        return self.tracker.output()
 
     def process(self, frame, last_good, last_good_t):
         """Return (frame to send, swapped frame to remember or None)."""
@@ -601,6 +753,8 @@ class Engine:
             info = self.det_worker.result
             if info is LatestWorker.UNSET:  # nothing detected yet: never show the live face meanwhile
                 return np.zeros_like(frame), None
+            if self.cfg["track_motion"]:
+                info = self.track_info(frame, info)
         else:
             info = self.find_face(frame)
         if info is not None:
@@ -747,6 +901,7 @@ class App:
         self.vars = {
             "size": tk.StringVar(value=self.cfg["size"]),
             "fps": tk.StringVar(value=str(self.cfg["fps"])),
+            "detect_samples": tk.StringVar(value=str(self.cfg["detect_samples"])),
             "smooth_mode": tk.BooleanVar(value=self.cfg["smooth_mode"]),
             "auto_downscale": tk.BooleanVar(value=self.cfg["auto_downscale"]),
             "grace_seconds": tk.DoubleVar(value=self.cfg["grace_seconds"]),
@@ -755,6 +910,7 @@ class App:
             "sharpen": tk.DoubleVar(value=self.cfg["sharpen"]),
             "color_match": tk.DoubleVar(value=self.cfg["color_match"]),
             "stabilize": tk.BooleanVar(value=self.cfg["stabilize"]),
+            "track_motion": tk.BooleanVar(value=self.cfg["track_motion"]),
             "stability": tk.DoubleVar(value=self.cfg["stability"]),
             "track_face": tk.BooleanVar(value=self.cfg["track_face"]),
             "close_to_tray": tk.BooleanVar(value=self.cfg["close_to_tray"]),
@@ -774,7 +930,8 @@ class App:
         v = self.vars
         rows = [
             ("Resolution (next Start)", ttk.Combobox(f, textvariable=v["size"], values=SIZES, state="readonly")),
-            ("Frame rate (next Start)", ttk.Combobox(f, textvariable=v["fps"], values=["30", "60"], state="readonly")),
+            ("Frame rate (next Start)", ttk.Combobox(f, textvariable=v["fps"], values=["24", "30", "60"], state="readonly")),
+            ("Landmark samples (steadier, 1-3)", ttk.Combobox(f, textvariable=v["detect_samples"], values=["1", "2", "3"], state="readonly")),
             ("Smooth mode (needed for 60 fps)", ttk.Checkbutton(f, variable=v["smooth_mode"])),
             ("Auto-lower resolution if slow", ttk.Checkbutton(f, variable=v["auto_downscale"])),
             ("Hold last frame when face lost (s)", ttk.Spinbox(f, textvariable=v["grace_seconds"], from_=0, to=5, increment=0.1, width=6)),
@@ -783,6 +940,7 @@ class App:
             ("Face sharpening (0 = off)", ttk.Spinbox(f, textvariable=v["sharpen"], from_=0, to=2, increment=0.1, width=6)),
             ("Colour match to live face (0 = off)", ttk.Spinbox(f, textvariable=v["color_match"], from_=0, to=1, increment=0.1, width=6)),
             ("Stabilize face (less shimmer)", ttk.Checkbutton(f, variable=v["stabilize"])),
+            ("Follow face every frame (flow)", ttk.Checkbutton(f, variable=v["track_motion"])),
             ("Stability 0-1 (higher = steadier)", ttk.Spinbox(f, textvariable=v["stability"], from_=0, to=1, increment=0.1, width=6)),
             ("Track the face (sharper, faster)", ttk.Checkbutton(f, variable=v["track_face"])),
             ("Start on launch (last face)", ttk.Checkbutton(f, variable=v["auto_start"])),
@@ -804,17 +962,26 @@ class App:
             wdg.grid(row=i, column=1, sticky="e", padx=(12, 0))
         ttk.Label(f, text='"raw" shows your real face when the face stays lost. "black" hides it.', wraplength=330).grid(row=len(rows), column=0, columnspan=2, pady=6)
         ttk.Button(f, text="Save settings", command=self.apply_settings).grid(row=len(rows) + 1, column=0, columnspan=2, sticky="ew")
+        ttk.Button(f, text="Stable 24 fps preset (steadiest picture)", command=self.apply_stable_preset).grid(
+            row=len(rows) + 4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         pre = ttk.Frame(f)
         pre.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Button(pre, text="Save look as preset for this face", command=self.save_preset).pack(side="left", expand=True, fill="x")
         ttk.Button(pre, text="Remove preset", command=self.clear_preset).pack(side="left", expand=True, fill="x")
         ttk.Label(f, text="A preset (sharpening, colour match, stabilize, enhancer) loads by itself when that face is picked.", wraplength=330).grid(row=len(rows) + 3, column=0, columnspan=2, pady=3)
 
+    def apply_stable_preset(self):
+        self.cfg.update(STABLE_24)
+        self.sync_vars()
+        self.bind_hotkeys()
+        self.persist()
+        self.msg.set("Stable 24 fps preset applied. Frame rate, resolution and detection size apply on the next Start.")
+
     # --- Presets (the "look" settings, remembered per face)
     def sync_vars(self):
         for k, var in self.vars.items():
             if k in self.cfg:
-                var.set(str(self.cfg[k]) if k in ("det_size", "fps") else self.cfg[k])
+                var.set(str(self.cfg[k]) if k in ("det_size", "fps", "detect_samples") else self.cfg[k])
 
     def save_preset(self):
         name = self.face.get()
@@ -846,6 +1013,7 @@ class App:
             new = {
                 "size": v["size"].get(),
                 "fps": int(v["fps"].get()),
+                "detect_samples": min(3, max(1, int(v["detect_samples"].get()))),
                 "smooth_mode": v["smooth_mode"].get(),
                 "auto_downscale": v["auto_downscale"].get(),
                 "grace_seconds": max(0.0, float(v["grace_seconds"].get())),
@@ -854,6 +1022,7 @@ class App:
                 "sharpen": max(0.0, float(v["sharpen"].get())),
                 "color_match": min(1.0, max(0.0, float(v["color_match"].get()))),
                 "stabilize": v["stabilize"].get(),
+                "track_motion": v["track_motion"].get(),
                 "stability": min(1.0, max(0.0, float(v["stability"].get()))),
                 "track_face": v["track_face"].get(),
                 "close_to_tray": v["close_to_tray"].get(),
