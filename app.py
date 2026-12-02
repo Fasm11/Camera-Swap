@@ -2,13 +2,17 @@
 
 Personal use only (insightface pretrained models are non-commercial).
 """
+import io
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 import traceback
 import urllib.request
+import zipfile
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -29,6 +33,7 @@ ENHANCER_PATH = ROOT / "models" / "GFPGANv1.4.onnx"  # optional
 SETTINGS_PATH = ROOT / "settings.json"
 VERSION_PATH = ROOT / "VERSION"  # bump this on every push so testers see "update available"
 VERSION_URL = "https://raw.githubusercontent.com/Fasm11/Camera-Swap/main/VERSION"
+ZIP_URL = "https://github.com/Fasm11/Camera-Swap/archive/refs/heads/main.zip"
 # 5 landmark positions of an FFHQ-aligned 512px face (what GFPGAN expects), as fractions of the crop
 FFHQ_512 = np.array([[0.37691676, 0.46864664], [0.62285697, 0.46912813], [0.50123859, 0.61331904],
                      [0.39308822, 0.72541100], [0.61150205, 0.72490465]], np.float32) * 512
@@ -120,6 +125,27 @@ def camera_list():
     except Exception:  # pygrabber missing or COM problem: fall back to plain numbers
         names = [f"Camera {i}" for i in range(5)]
     return [(i, n) for i, n in enumerate(names) if "virtual camera" not in n.lower()]
+
+
+def download_update(dest=ROOT, url=ZIP_URL):
+    """Fetch the latest repo zip and replace the top-level files that differ. Returns the changed file names.
+    Folders (models, faces) and settings.json are not in the zip, so they are never touched."""
+    data = urllib.request.urlopen(url, timeout=30).read()
+    files = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for info in z.infolist():
+            parts = info.filename.split("/")  # "Camera-Swap-main/app.py"; deeper paths and odd names are skipped
+            if len(parts) == 2 and parts[1] and parts[1] not in (".", "..") and "\\" not in parts[1]:
+                files[parts[1]] = z.read(info)
+    if "app.py" not in files:
+        raise ValueError("The download did not contain app.py. Nothing was changed.")
+    changed = []
+    for name, content in files.items():
+        p = Path(dest) / name
+        if not p.exists() or p.read_bytes() != content:
+            p.write_bytes(content)
+            changed.append(name)
+    return changed
 
 
 def is_newer(remote, local):
@@ -552,6 +578,7 @@ class App:
         ttk.Label(f, textvariable=self.msg, wraplength=self.PREVIEW_W).pack(pady=3, fill="x")
         self.ver = tk.StringVar(value=f"Version {VERSION}")
         ttk.Label(f, textvariable=self.ver, foreground="gray").pack(pady=(3, 0), fill="x")
+        ttk.Button(f, text="Update now", command=self.update_now).pack(pady=3, fill="x")
 
     # --- Settings tab
     def build_settings(self, f):
@@ -734,13 +761,44 @@ class App:
         finally:
             self.switching = False
 
+    def update_now(self):
+        """Update from inside the app: no .bat or .ps1 involved, so Windows SmartScreen has nothing to warn about."""
+        if self.engine:
+            self.msg.set("Stop the swap first, then update.")
+            return
+        if not messagebox.askyesno("Update", "Download the latest version from GitHub and restart the app?\nYour models, faces and settings are kept."):
+            return
+        self.msg.set("Updating...")
+        threading.Thread(target=self._update_now, daemon=True).start()
+
+    def _update_now(self):
+        try:
+            changed = download_update()
+            if not changed:
+                self.set_status("Already up to date.")
+                return
+            if "requirements.txt" in changed:
+                self.set_status("Installing new packages (can take a minute)...")
+                r = subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")],
+                                   capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise RuntimeError("Package install failed: " + r.stderr[-300:])
+            self.set_status(f"Updated {', '.join(changed)}. Restarting...")
+            # a helper process waits for this one to exit (camera free), then starts the new version
+            subprocess.Popen([sys.executable, "-c", "import sys,time,subprocess;time.sleep(3);subprocess.Popen([sys.executable,sys.argv[1]])",
+                              str(ROOT / "app.py")], cwd=ROOT, creationflags=0x00000008 | 0x00000200)  # DETACHED_PROCESS | NEW_PROCESS_GROUP
+            self.root.after(500, self.quit)
+        except Exception as e:  # keep the old version running and show why
+            self.last_error = traceback.format_exc()
+            self.set_status(f"Update failed: {e}")
+
     def check_update(self):
         try:
             remote = urllib.request.urlopen(VERSION_URL, timeout=4).read().decode()
         except (OSError, ValueError):
             return  # offline or repo private: say nothing
         if is_newer(remote, VERSION):
-            self.root.after(0, self.ver.set, f"Version {VERSION}. New version {remote.strip()} available: close the app and run update.bat")
+            self.root.after(0, self.ver.set, f"Version {VERSION}. New version {remote.strip()} available: click Update now")
 
     # --- Output window (share this window in Discord: no camera driver needed)
     def open_output(self):

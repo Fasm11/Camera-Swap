@@ -290,6 +290,51 @@ def test_tray_icon_is_a_drawn_image():
     assert img.size == (64, 64) and img.getbbox() is not None
 
 
+def _fake_zip(entries):
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, data in entries.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_download_update_replaces_changed_top_level_files_only(monkeypatch):
+    zipped = _fake_zip({
+        "Camera-Swap-main/app.py": "new code",
+        "Camera-Swap-main/VERSION": "9.9\n",
+        "Camera-Swap-main/faces/.gitkeep": "",  # a folder entry: must be skipped
+        "Camera-Swap-main/../evil.txt": "x",  # path trick: must be skipped
+        "Camera-Swap-main/a\\b.txt": "x",  # backslash name: must be skipped
+    })
+    monkeypatch.setattr(app.urllib.request, "urlopen", lambda url, timeout=0: type("R", (), {"read": lambda s: zipped})())
+    with tempfile.TemporaryDirectory() as d:
+        dest = Path(d)
+        (dest / "app.py").write_text("old code")
+        (dest / "settings.json").write_text("mine")
+        (dest / "models").mkdir()
+        (dest / "models" / "m.onnx").write_text("model")
+        assert sorted(app.download_update(dest)) == ["VERSION", "app.py"]
+        assert (dest / "app.py").read_text() == "new code"
+        assert (dest / "settings.json").read_text() == "mine"  # user files untouched
+        assert (dest / "models" / "m.onnx").read_text() == "model"
+        assert not (dest / "faces").exists() and not (dest.parent / "evil.txt").exists()
+        assert app.download_update(dest) == []  # second run: already current
+
+
+def test_download_update_refuses_a_zip_without_app_py(monkeypatch):
+    import pytest
+
+    zipped = _fake_zip({"Camera-Swap-main/README.md": "hi"})
+    monkeypatch.setattr(app.urllib.request, "urlopen", lambda url, timeout=0: type("R", (), {"read": lambda s: zipped})())
+    with tempfile.TemporaryDirectory() as d:
+        with pytest.raises(ValueError):
+            app.download_update(Path(d))
+        assert list(Path(d).iterdir()) == []  # nothing written
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)

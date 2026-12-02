@@ -17,7 +17,19 @@ Click **Copy debug info** on the Main tab and paste the result in a message. It 
 
 ## Update
 
-Double-click `update.bat`. It downloads the latest version from GitHub and replaces only the code and docs. Your `models`, `faces`, `settings.json` and `run.bat` are never touched. If a new version needs new packages, it installs them for you. Close the app first, and start it again after.
+Click **Update now** in the app's Main tab (stop the swap first). It downloads the latest version from GitHub, replaces only the code and docs, installs any new packages, and restarts itself. Your `models`, `faces` and `settings.json` are never touched. Nothing is run from a downloaded script, so Windows has nothing to warn about.
+
+`update.bat` still works as a backup, but Windows may warn about it (see below).
+
+### Windows says it is dangerous ("Windows protected your PC")
+
+That is SmartScreen. It warns about any `.bat` or `.ps1` that came from the internet and is not signed with a paid certificate. The files are plain text you can open in Notepad to read. To get past it:
+
+- Best: before unzipping, right-click the zip, choose **Properties**, tick **Unblock**, click OK, then unzip. Nothing will warn.
+- Or: on the warning, click **More info**, then **Run anyway**.
+- After the first install, use **Update now** in the app instead of `update.bat`.
+
+If instead Windows Security (Defender) says it removed or blocked a threat, tell me the exact name it shows.
 
 ## Use
 
