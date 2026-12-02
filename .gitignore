@@ -4,3 +4,4 @@ __pycache__/
 faces/*
 !faces/.gitkeep
 run.bat
+settings.json

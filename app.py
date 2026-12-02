@@ -1,9 +1,9 @@
 """Face Swap Filter: live camera -> Target Face swap -> Virtual Camera (for Discord).
 
 Personal use only (insightface pretrained models are non-commercial).
-Hotkeys: F9 swap on/off (off = black), F10 Raw Feed on/off.
 """
 import json
+import os
 import threading
 import time
 import tkinter as tk
@@ -18,22 +18,55 @@ import pyvirtualcam
 from insightface.app import FaceAnalysis
 from insightface.app.common import Face
 from insightface.model_zoo import get_model
+from PIL import Image, ImageTk
 
 ROOT = Path(__file__).parent
 FACES_DIR = ROOT / "faces"
 SWAPPER_PATH = ROOT / "models" / "inswapper_128.onnx"
+SETTINGS_PATH = ROOT / "settings.json"
 MAX_PHOTOS = 10
-GRACE_SECONDS = 0.5  # hold last swapped frame this long when the face is lost
 MIN_FPS = 15
-SIZES = [(1280, 720), (960, 540)]
-HOTKEY_SWAP, HOTKEY_RAW = "f9", "f10"
+SIZES = ["1280x720", "960x540", "640x360"]  # best to worst; auto-downscale walks down this list
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
+DEFAULTS = {
+    "camera": 0,
+    "face": "",
+    "size": "1280x720",
+    "auto_downscale": True,
+    "grace_seconds": 0.5,  # hold last swapped frame this long when the face is lost
+    "lost_face": "raw",  # what to send after the grace hold: "raw" or "black"
+    "det_size": 320,  # bigger finds small/turned faces better, but is slower
+    "hotkey_swap": "f9",
+    "hotkey_raw": "f10",
+    "preview": True,
+}
 
 try:
     onnxruntime.preload_dlls()  # find CUDA/cuDNN from pip packages
 except Exception:  # CPU-only runtime has nothing to preload
     pass
 PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+
+# ---------- Settings ----------
+def load_settings(path=SETTINGS_PATH):
+    """Defaults overlaid with the saved file; unknown or broken files fall back to defaults."""
+    cfg = dict(DEFAULTS)
+    try:
+        saved = json.loads(Path(path).read_text())
+        cfg.update({k: v for k, v in saved.items() if k in DEFAULTS and type(v) is type(DEFAULTS[k])})
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_settings(cfg, path=SETTINGS_PATH):
+    Path(path).write_text(json.dumps(cfg, indent=2))
+
+
+def parse_size(s):
+    w, h = s.split("x")
+    return int(w), int(h)
 
 
 # ---------- Face Set ----------
@@ -84,26 +117,32 @@ def load_face_set(folder, analyser):
 
 # ---------- Engine ----------
 class Engine:
-    def __init__(self, cam_index, source, status):
+    def __init__(self, cam_index, source, status, cfg):
         self.cam_index, self.source, self.status = cam_index, source, status
+        self.cfg = cfg  # shared with the UI: grace, lost_face, preview apply live
         self.swap_on, self.raw_on = True, False
+        self.preview_frame = None
         self.stop = threading.Event()
         # detection only: the swapper needs just the landmarks
         self.detector = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"], providers=PROVIDERS)
-        self.detector.prepare(ctx_id=0, det_size=(320, 320))
+        self.detector.prepare(ctx_id=0, det_size=(cfg["det_size"], cfg["det_size"]))
         self.swapper = get_model(str(SWAPPER_PATH), providers=PROVIDERS)
+
+    def open_cam(self, size_i):
+        return pyvirtualcam.Camera(*parse_size(SIZES[size_i]), 30, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
 
     def run(self):
         cap = cv2.VideoCapture(self.cam_index, cv2.CAP_DSHOW)
         if not cap.isOpened():
             self.status(f"Cannot open camera {self.cam_index}")
             return
-        size_i = 0
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, SIZES[0][0])
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, SIZES[0][1])
+        size_i = SIZES.index(self.cfg["size"]) if self.cfg["size"] in SIZES else 0
+        w, h = parse_size(SIZES[size_i])
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
         cap.set(cv2.CAP_PROP_FPS, 30)
         try:
-            cam = pyvirtualcam.Camera(*SIZES[0], 30, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
+            cam = self.open_cam(size_i)
         except RuntimeError:
             cap.release()
             self.status("Virtual Camera failed. Open OBS, click Start Virtual Camera once, click Stop, close OBS, retry. See README.")
@@ -114,21 +153,24 @@ class Engine:
                 ok, frame = cap.read()
                 if not ok:
                     continue
-                w, h = SIZES[size_i]
+                w, h = parse_size(SIZES[size_i])
                 frame = cv2.resize(frame, (w, h))
-                out = self.process(frame, last_good, last_good_t)
-                if out[1] is not None:
-                    last_good, last_good_t = out[1], time.time()
-                cam.send(out[0])
+                out, swapped = self.process(frame, last_good, last_good_t)
+                if swapped is not None:
+                    last_good, last_good_t = swapped, time.time()
+                cam.send(out)
+                self.preview_frame = out if self.cfg["preview"] else None
                 ticks = (ticks + [time.time()])[-30:]
                 fps = (len(ticks) - 1) / (ticks[-1] - ticks[0]) if len(ticks) > 1 else 30
-                self.status(f"{'RAW' if self.raw_on else 'swap' if self.swap_on else 'BLACK'}  {fps:.0f} fps  {w}x{h}")
-                if len(ticks) == 30 and fps < MIN_FPS and size_i + 1 < len(SIZES):
+                mode = "RAW" if self.raw_on else "swap" if self.swap_on else "BLACK"
+                self.status(f"{mode}  {fps:.0f} fps  {w}x{h}")
+                if self.cfg["auto_downscale"] and len(ticks) == 30 and fps < MIN_FPS and size_i + 1 < len(SIZES):
                     size_i += 1
                     cam.close()
-                    cam = pyvirtualcam.Camera(*SIZES[size_i], 30, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
+                    cam = self.open_cam(size_i)
                     ticks = []
         finally:
+            self.preview_frame = None
             cap.release()
             cam.close()
 
@@ -143,9 +185,9 @@ class Engine:
             biggest = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
             swapped = self.swapper.get(frame, biggest, self.source, paste_back=True)
             return swapped, swapped
-        if last_good is not None and time.time() - last_good_t < GRACE_SECONDS:
+        if last_good is not None and time.time() - last_good_t < self.cfg["grace_seconds"]:
             return last_good, None
-        return frame, None  # face lost: Raw Feed (decision Q13)
+        return (np.zeros_like(frame) if self.cfg["lost_face"] == "black" else frame), None
 
     def toggle_swap(self):
         self.swap_on, self.raw_on = not self.swap_on, False
@@ -156,31 +198,139 @@ class Engine:
 
 # ---------- UI ----------
 class App:
+    PREVIEW_W = 400
+
     def __init__(self):
         FACES_DIR.mkdir(exist_ok=True)
+        self.cfg = load_settings()
+        self.engine = None
+        self.hotkeys = []
         self.root = tk.Tk()
         self.root.title("Face Swap Filter")
-        self.engine = None
-        self.cam = ttk.Combobox(self.root, values=[f"Camera {i}" for i in range(5)], state="readonly")
-        self.cam.current(0)
-        self.face = ttk.Combobox(self.root, values=self.face_names(), state="readonly")
-        self.btn = ttk.Button(self.root, text="Start", command=self.toggle)
-        self.msg = tk.StringVar(value="Put photos in faces/<name>/ then pick one.")
-        for wdg in (self.cam, self.face, self.btn, ttk.Label(self.root, textvariable=self.msg, wraplength=320)):
-            wdg.pack(padx=10, pady=5, fill="x")
-        keyboard.add_hotkey(HOTKEY_SWAP, lambda: self.engine and self.engine.toggle_swap())
-        keyboard.add_hotkey(HOTKEY_RAW, lambda: self.engine and self.engine.toggle_raw())
+        self.root.resizable(False, False)
+        tabs = ttk.Notebook(self.root)
+        tabs.pack(fill="both", expand=True, padx=8, pady=8)
+        main, sets = ttk.Frame(tabs, padding=8), ttk.Frame(tabs, padding=8)
+        tabs.add(main, text="Main")
+        tabs.add(sets, text="Settings")
+        self.build_main(main)
+        self.build_settings(sets)
+        self.bind_hotkeys()
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        self.tick_preview()
 
+    # --- Main tab
+    def build_main(self, f):
+        self.cam = ttk.Combobox(f, values=[f"Camera {i}" for i in range(5)], state="readonly")
+        self.cam.current(min(self.cfg["camera"], 4))
+        self.face = ttk.Combobox(f, values=self.face_names(), state="readonly")
+        if self.cfg["face"] in self.face["values"]:
+            self.face.set(self.cfg["face"])
+        row = ttk.Frame(f)
+        ttk.Button(row, text="Refresh faces", command=self.refresh_faces).pack(side="left", expand=True, fill="x")
+        ttk.Button(row, text="Open faces folder", command=lambda: os.startfile(FACES_DIR)).pack(side="left", expand=True, fill="x")
+        self.btn = ttk.Button(f, text="Start", command=self.toggle)
+        ctl = ttk.Frame(f)
+        ttk.Button(ctl, text="Swap on/off", command=lambda: self.engine and self.engine.toggle_swap()).pack(side="left", expand=True, fill="x")
+        ttk.Button(ctl, text="Raw Feed on/off", command=lambda: self.engine and self.engine.toggle_raw()).pack(side="left", expand=True, fill="x")
+        self.preview = ttk.Label(f, text="Preview appears here", anchor="center", relief="sunken")
+        self.preview.config(width=self.PREVIEW_W // 8)
+        self.msg = tk.StringVar(value="Put photos in faces/<name>/ then pick one.")
+        for wdg in (ttk.Label(f, text="Camera"), self.cam, ttk.Label(f, text="Face"), self.face, row, self.btn, ctl, self.preview):
+            wdg.pack(pady=3, fill="x")
+        ttk.Label(f, textvariable=self.msg, wraplength=self.PREVIEW_W).pack(pady=3, fill="x")
+
+    # --- Settings tab
+    def build_settings(self, f):
+        self.vars = {
+            "size": tk.StringVar(value=self.cfg["size"]),
+            "auto_downscale": tk.BooleanVar(value=self.cfg["auto_downscale"]),
+            "grace_seconds": tk.DoubleVar(value=self.cfg["grace_seconds"]),
+            "lost_face": tk.StringVar(value=self.cfg["lost_face"]),
+            "det_size": tk.StringVar(value=str(self.cfg["det_size"])),
+            "hotkey_swap": tk.StringVar(value=self.cfg["hotkey_swap"]),
+            "hotkey_raw": tk.StringVar(value=self.cfg["hotkey_raw"]),
+            "preview": tk.BooleanVar(value=self.cfg["preview"]),
+        }
+        v = self.vars
+        rows = [
+            ("Resolution (next Start)", ttk.Combobox(f, textvariable=v["size"], values=SIZES, state="readonly")),
+            ("Auto-lower resolution if slow", ttk.Checkbutton(f, variable=v["auto_downscale"])),
+            ("Hold last frame when face lost (s)", ttk.Spinbox(f, textvariable=v["grace_seconds"], from_=0, to=5, increment=0.1, width=6)),
+            ("When face stays lost", ttk.Combobox(f, textvariable=v["lost_face"], values=["raw", "black"], state="readonly")),
+            ("Detection size (next Start)", ttk.Combobox(f, textvariable=v["det_size"], values=["320", "480", "640"], state="readonly")),
+            ("Hotkey: swap on/off", ttk.Entry(f, textvariable=v["hotkey_swap"], width=10)),
+            ("Hotkey: Raw Feed", ttk.Entry(f, textvariable=v["hotkey_raw"], width=10)),
+            ("Show preview (costs some fps)", ttk.Checkbutton(f, variable=v["preview"])),
+        ]
+        for i, (label, wdg) in enumerate(rows):
+            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3)
+            wdg.grid(row=i, column=1, sticky="e", padx=(12, 0))
+        ttk.Label(f, text='"raw" shows your real face when the face stays lost. "black" hides it.', wraplength=330).grid(row=len(rows), column=0, columnspan=2, pady=6)
+        ttk.Button(f, text="Save settings", command=self.apply_settings).grid(row=len(rows) + 1, column=0, columnspan=2, sticky="ew")
+
+    def apply_settings(self):
+        v = self.vars
+        try:
+            new = {
+                "size": v["size"].get(),
+                "auto_downscale": v["auto_downscale"].get(),
+                "grace_seconds": max(0.0, float(v["grace_seconds"].get())),
+                "lost_face": v["lost_face"].get(),
+                "det_size": int(v["det_size"].get()),
+                "hotkey_swap": v["hotkey_swap"].get().strip().lower(),
+                "hotkey_raw": v["hotkey_raw"].get().strip().lower(),
+                "preview": v["preview"].get(),
+            }
+            for k in ("hotkey_swap", "hotkey_raw"):
+                keyboard.parse_hotkey(new[k])  # raises ValueError on a bad key name
+        except (ValueError, tk.TclError) as e:
+            messagebox.showerror("Settings", f"Invalid value: {e}")
+            return
+        self.cfg.update(new)  # same dict the running Engine reads
+        self.bind_hotkeys()
+        self.persist()
+        self.msg.set("Settings saved. Resolution and detection size apply on next Start.")
+
+    def persist(self):
+        self.cfg["camera"] = int(self.cam.get().split()[-1])
+        self.cfg["face"] = self.face.get()
+        save_settings(self.cfg)
+
+    def bind_hotkeys(self):
+        for h in self.hotkeys:
+            keyboard.remove_hotkey(h)
+        self.hotkeys = [
+            keyboard.add_hotkey(self.cfg["hotkey_swap"], lambda: self.engine and self.engine.toggle_swap()),
+            keyboard.add_hotkey(self.cfg["hotkey_raw"], lambda: self.engine and self.engine.toggle_raw()),
+        ]
+
+    # --- Faces
     def face_names(self):
         return sorted(p.name for p in FACES_DIR.iterdir() if p.is_dir())
 
+    def refresh_faces(self):
+        self.face["values"] = self.face_names()
+
+    # --- Preview
+    def tick_preview(self):
+        frame = self.engine.preview_frame if self.engine else None
+        if frame is not None:
+            h, w = frame.shape[:2]
+            small = cv2.resize(frame, (self.PREVIEW_W, self.PREVIEW_W * h // w))
+            self.photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
+            self.preview.config(image=self.photo, text="", width=0)
+        elif self.preview.cget("image"):
+            self.preview.config(image="", text="Preview appears here", width=self.PREVIEW_W // 8)
+        self.root.after(66, self.tick_preview)
+
+    # --- Start / stop
     def set_status(self, text):
         self.root.after(0, self.msg.set, text)
 
     def toggle(self):
         if self.engine:
-            self.quit_engine()
+            self.engine.stop.set()
             return
         name = self.face.get()
         if not name:
@@ -191,6 +341,7 @@ class App:
             if not messagebox.askyesno("Consent", f"Do you have the OK of the person in '{name}' to use their face?"):
                 return
             save_consent(folder)
+        self.persist()
         self.msg.set("Loading models (first run downloads them)...")
         self.btn.config(state="disabled")
         threading.Thread(target=self.start_engine, args=(folder,), daemon=True).start()
@@ -199,7 +350,7 @@ class App:
         try:
             if not SWAPPER_PATH.exists():
                 raise FileNotFoundError(f"Missing {SWAPPER_PATH}. See README.")
-            eng = Engine(int(self.cam.get().split()[-1]), None, self.set_status)
+            eng = Engine(self.cfg["camera"], None, self.set_status, self.cfg)
             recog = FaceAnalysis(name="buffalo_l", allowed_modules=["detection", "recognition"], providers=PROVIDERS)
             recog.prepare(ctx_id=0, det_size=(640, 640))
             eng.source, problems = load_face_set(folder, recog)
@@ -217,12 +368,10 @@ class App:
         self.engine = None
         self.root.after(0, lambda: self.btn.config(text="Start", state="normal"))
 
-    def quit_engine(self):
-        self.engine.stop.set()
-
     def quit(self):
         if self.engine:
             self.engine.stop.set()
+        self.persist()
         self.root.destroy()
 
 

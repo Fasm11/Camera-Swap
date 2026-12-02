@@ -19,9 +19,9 @@ OBS's camera driver is not registered yet. Open OBS once, click **Start Virtual 
 1. Make a folder `faces\<name>\` and put 1 to 10 photos of one person in it (front, plus sides if you have them). Each photo needs exactly one clear face.
 2. Double-click `run.bat`. Pick the camera and face, click Start. Confirm consent once per folder. The first Start downloads more models.
 3. In Discord: Settings, Voice & Video, Camera: "OBS Virtual Camera".
-4. **F9** swap on/off (off sends black). **F10** Raw Feed on/off.
+4. **F9** swap on/off (off sends black). **F10** Raw Feed on/off. The same two buttons are in the window.
 
-No face in frame: holds the last swapped frame for 0.5 s, then shows the Raw Feed. Below 15 fps it drops from 1280x720 to 960x540.
+The **Settings** tab (saved in `settings.json`): resolution, auto-lower resolution below 15 fps, how long to hold the last frame when the face is lost, what to send after that (`raw` = your real face, `black` = hide it), detection size (bigger finds turned faces better but is slower), hotkeys, and the preview. Resolution and detection size apply on the next Start.
 
 ## Tests
 

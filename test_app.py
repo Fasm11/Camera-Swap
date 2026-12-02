@@ -14,6 +14,21 @@ def test_mean_identity_is_unit_and_between_inputs():
     assert np.allclose(m, [2**-0.5, 2**-0.5, 0])
 
 
+def test_settings_defaults_overlay_and_bad_values_ignored():
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "s.json"
+        assert app.load_settings(p) == app.DEFAULTS  # missing file
+        p.write_text(json.dumps({"grace_seconds": 1.5, "lost_face": 7, "junk": 1}))
+        cfg = app.load_settings(p)
+        assert cfg["grace_seconds"] == 1.5
+        assert cfg["lost_face"] == "raw"  # wrong type ignored
+        assert "junk" not in cfg
+        app.save_settings(cfg, p)
+        assert app.load_settings(p) == cfg
+        p.write_text("not json")
+        assert app.load_settings(p) == app.DEFAULTS
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)
