@@ -67,6 +67,7 @@ DEFAULTS = {
     "hotkey_next_face": "f11",
     "color_match": 0.7,  # 0..1: pull the swapped face's colours toward your live skin tone; 0 = off
     "stabilize": True,  # smooth landmark jitter so the face does not shimmer
+    "stability": 0.7,  # 0..1: how hard a steady face is smoothed (higher = steadier, slightly more lag on slow moves)
     "enhance": False,  # GFPGAN face enhancer: much sharper, but costs a lot of fps. Needs ENHANCER_PATH
     "enhance_strength": 0.8,  # 0..1 blend of enhanced face over the swapped face
     "hotkey_swap": "f9",
@@ -262,17 +263,41 @@ def padded_box(bbox, w, h, pad=0.6):
             min(int(bbox[2] + pad * bw), w), min(int(bbox[3] + pad * bh), h))
 
 
-def smooth_kps(prev, new, face_w):
-    """Damp small landmark jitter; follow big moves immediately."""
-    new = np.asarray(new, np.float32)
-    if prev is None:
-        return new
-    move = float(np.linalg.norm(new - prev, axis=1).mean())
-    follow = min(1.0, max(0.35, move / (0.06 * face_w)))
-    return prev + (new - prev) * follow
+class KpsFilter:
+    """One Euro filter on the 5 face landmarks: a steady face is smoothed hard (no jitter),
+    a fast head move is smoothed almost not at all (no lag). Time-based, so uneven detection rates are fine."""
+
+    def __init__(self, beta=6.0, d_cutoff=1.0):
+        self.beta, self.d_cutoff, self.x = beta, d_cutoff, None
+
+    def reset(self):
+        self.x = None
+
+    @staticmethod
+    def _alpha(dt, cutoff):
+        return 1.0 / (1.0 + 1.0 / (2 * np.pi * cutoff) / dt)
+
+    def __call__(self, kps, face_w, t, min_cutoff=1.0):
+        kps = np.asarray(kps, np.float32)
+        if self.x is None:
+            self.x, self.dx, self.t = kps.copy(), np.zeros_like(kps), t
+            return kps
+        dt = max(t - self.t, 1e-3)
+        self.t = t
+        a = self._alpha(dt, self.d_cutoff)  # speed is itself smoothed, so detector noise does not read as motion
+        self.dx = a * (kps - self.x) / dt + (1 - a) * self.dx
+        speed = float(np.linalg.norm(self.dx, axis=1).mean()) / max(face_w, 1.0)  # face widths per second
+        a = self._alpha(dt, min_cutoff + self.beta * speed)
+        self.x = a * kps + (1 - a) * self.x
+        return self.x.copy()
 
 
-def color_match(swapped, orig, bbox, strength):
+def stability_to_cutoff(stability):
+    """0 = light smoothing (4 Hz), 1 = heavy (0.6 Hz)."""
+    return 4.0 * 0.15 ** min(max(stability, 0.0), 1.0)
+
+
+def color_match(swapped, orig, bbox, strength, state=None):
     """Shift the swapped face's LAB mean/std toward the original face's, in place, only where the swap changed pixels."""
     h, w = swapped.shape[:2]
     x1, y1 = max(int(bbox[0]), 0), max(int(bbox[1]), 0)
@@ -294,6 +319,12 @@ def color_match(swapped, orig, bbox, strength):
     inside_u8 = inside.astype(np.uint8)
     (mu_s, sd_s), (mu_o, sd_o) = ((a.ravel(), b.ravel() + 1e-3) for a, b in
                                   (cv2.meanStdDev(s_lab, mask=inside_u8), cv2.meanStdDev(o_lab, mask=inside_u8)))
+    if state is not None:  # average the stats over time: recomputed from scratch each frame they make brightness pump
+        cur = np.stack([mu_s, sd_s, mu_o, sd_o])
+        if "stats" in state:
+            cur = 0.15 * cur + 0.85 * state["stats"]
+        state["stats"] = cur
+        mu_s, sd_s, mu_o, sd_o = cur
     fixed = (s_lab - mu_s) * np.clip(sd_o / sd_s, 0.7, 1.4) + mu_o
     fixed = cv2.cvtColor(np.clip(fixed, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
     delta = (fixed.astype(np.float32) - ss) * mask
@@ -429,7 +460,8 @@ class Engine:
         self.cam_index, self.source, self.status = cam_index, source, status
         self.cfg = cfg  # shared with the UI: grace, lost_face, preview apply live
         self.swap_on, self.raw_on = True, False
-        self.preview_frame, self.output_frame, self.prev_kps = None, None, None
+        self.preview_frame, self.output_frame, self.kps_filter = None, None, KpsFilter()
+        self.cm_state = {}  # colour-match stats averaged over time
         self.last_bbox, self.since_full = None, 0
         self.stop = threading.Event()
         # detection only: the swapper needs just the landmarks
@@ -514,32 +546,47 @@ class Engine:
             if cam:
                 cam.close()
 
+    def _detect_near(self, frame, bbox):
+        """Detect inside a crop around bbox; results are in frame coordinates."""
+        x1, y1, x2, y2 = padded_box(bbox, frame.shape[1], frame.shape[0], pad=1.0)
+        faces = self.detector.get(frame[y1:y2, x1:x2])
+        for f in faces:
+            f.bbox = f.bbox + [x1, y1, x1, y1]
+            f.kps = f.kps + [x1, y1]
+        return faces
+
     def detect(self, frame):
-        """Faces in frame coordinates. Near the last face first: the detector sees the face bigger, so landmarks are more exact."""
-        if self.cfg["track_face"] and self.last_bbox is not None and self.since_full < FULL_CHECK_EVERY:
-            x1, y1, x2, y2 = padded_box(self.last_bbox, frame.shape[1], frame.shape[0], pad=1.0)
-            faces = self.detector.get(frame[y1:y2, x1:x2])
+        """Faces in frame coordinates. Near the last face: the detector sees the face bigger, so landmarks are more exact.
+        Landmarks always come from such a crop, even right after a full-frame look, because crop and full-frame
+        landmarks differ by a few pixels and mixing them makes the face jump."""
+        if not self.cfg["track_face"]:
+            return self.detector.get(frame)
+        if self.last_bbox is not None and self.since_full < FULL_CHECK_EVERY:
+            faces = self._detect_near(frame, self.last_bbox)
             if faces:
-                for f in faces:
-                    f.bbox = f.bbox + [x1, y1, x1, y1]
-                    f.kps = f.kps + [x1, y1]
                 self.since_full += 1
                 return faces
         self.since_full = 0  # lost it, or time for a full look (another or bigger face may have appeared)
-        return self.detector.get(frame)
+        full = self.detector.get(frame)
+        if not full:
+            return full
+        biggest = max(full, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
+        return self._detect_near(frame, biggest.bbox) or full
 
     def find_face(self, frame):
         """(smoothed landmarks, face box) of the biggest face, or None. Keeps the tracking state; may run in a worker thread."""
         faces = self.detect(frame)
         if not faces:
-            self.prev_kps = self.last_bbox = None  # face lost: do not smooth toward, or search around, an old position
+            self.kps_filter.reset()  # face lost: do not smooth toward, or search around, an old position
+            self.cm_state.clear()
+            self.last_bbox = None
             return None
         biggest = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
         bbox = np.asarray(biggest.bbox, np.float32)
         kps = np.asarray(biggest.kps, np.float32)
         self.last_bbox = bbox
         if self.cfg["stabilize"]:
-            kps = self.prev_kps = smooth_kps(self.prev_kps, kps, bbox[2] - bbox[0])
+            kps = self.kps_filter(kps, bbox[2] - bbox[0], time.perf_counter(), stability_to_cutoff(self.cfg["stability"]))
         return kps, bbox
 
     def process(self, frame, last_good, last_good_t):
@@ -574,7 +621,7 @@ class Engine:
             else:
                 swapped = self.swapper.get(crop, local, self.source, paste_back=True)
             if self.cfg["color_match"] > 0:
-                color_match(swapped, crop, bbox, self.cfg["color_match"])  # crop is a view of the untouched camera frame
+                color_match(swapped, crop, bbox, self.cfg["color_match"], self.cm_state)  # crop is a view of the untouched camera frame
             if self.cfg["enhance"] and self.enhancer:
                 enhance_face(self.enhancer, swapped, local.kps, self.cfg["enhance_strength"])
             else:
@@ -708,6 +755,7 @@ class App:
             "sharpen": tk.DoubleVar(value=self.cfg["sharpen"]),
             "color_match": tk.DoubleVar(value=self.cfg["color_match"]),
             "stabilize": tk.BooleanVar(value=self.cfg["stabilize"]),
+            "stability": tk.DoubleVar(value=self.cfg["stability"]),
             "track_face": tk.BooleanVar(value=self.cfg["track_face"]),
             "close_to_tray": tk.BooleanVar(value=self.cfg["close_to_tray"]),
             "start_minimized": tk.BooleanVar(value=self.cfg["start_minimized"]),
@@ -735,6 +783,7 @@ class App:
             ("Face sharpening (0 = off)", ttk.Spinbox(f, textvariable=v["sharpen"], from_=0, to=2, increment=0.1, width=6)),
             ("Colour match to live face (0 = off)", ttk.Spinbox(f, textvariable=v["color_match"], from_=0, to=1, increment=0.1, width=6)),
             ("Stabilize face (less shimmer)", ttk.Checkbutton(f, variable=v["stabilize"])),
+            ("Stability 0-1 (higher = steadier)", ttk.Spinbox(f, textvariable=v["stability"], from_=0, to=1, increment=0.1, width=6)),
             ("Track the face (sharper, faster)", ttk.Checkbutton(f, variable=v["track_face"])),
             ("Start on launch (last face)", ttk.Checkbutton(f, variable=v["auto_start"])),
             ("Start hidden in the tray", ttk.Checkbutton(f, variable=v["start_minimized"])),
@@ -805,6 +854,7 @@ class App:
                 "sharpen": max(0.0, float(v["sharpen"].get())),
                 "color_match": min(1.0, max(0.0, float(v["color_match"].get()))),
                 "stabilize": v["stabilize"].get(),
+                "stability": min(1.0, max(0.0, float(v["stability"].get()))),
                 "track_face": v["track_face"].get(),
                 "close_to_tray": v["close_to_tray"].get(),
                 "start_minimized": v["start_minimized"].get(),

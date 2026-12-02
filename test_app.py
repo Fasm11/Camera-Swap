@@ -98,13 +98,33 @@ def test_latest_frame_skips_stale_frames():
     assert app.LatestFrame(type("Dead", (), {"read": lambda s: (False, None)})()).get(0.05) is None
 
 
-def test_smooth_kps_damps_jitter_but_follows_real_moves():
-    prev = np.array([[100, 100]] * 5, np.float32)
-    assert (app.smooth_kps(None, prev, 200) == prev).all()
-    jitter = app.smooth_kps(prev, prev + 1.0, 200)  # 1 px wobble on a 200 px face
-    assert 0 < np.abs(jitter - prev).max() < 1.0  # only part of the wobble passes
-    big = app.smooth_kps(prev, prev + 40.0, 200)  # real head move
-    assert np.allclose(big, prev + 40.0)
+def test_kps_filter_steadies_jitter_but_keeps_up_with_real_moves():
+    base = np.array([[100, 100], [160, 100], [130, 130], [105, 160], [155, 160]], np.float32)
+    rng = np.random.default_rng(0)
+    f, cutoff = app.KpsFilter(), app.stability_to_cutoff(0.7)
+    assert (f(base, 200, 0.0, cutoff) == base).all()  # first sample passes through
+    f.reset()
+    raw, out = [], []
+    for i in range(300):  # 5 s at 60 Hz, face held still, detector noisy by 1.5 px
+        noisy = base + rng.normal(0, 1.5, base.shape)
+        filtered = f(noisy, 200, i / 60, cutoff)
+        if i > 60:
+            raw.append(np.abs(noisy - base).mean())
+            out.append(np.abs(filtered - base).mean())
+    assert np.mean(out) < 0.5 * np.mean(raw)  # jitter at least halved
+    lag = []
+    for i in range(18):  # face glides 120 px in 0.3 s
+        target = base + [120 * (i + 1) / 18, 0]
+        lag.append(np.abs(f(target, 200, 5 + (i + 1) / 60, cutoff) - target).mean())
+    assert max(lag) < 15  # still follows a fast move closely
+    for j in range(90):
+        settled = f(target, 200, 5.3 + (j + 1) / 60, cutoff)
+    assert np.abs(settled - target).mean() < 1  # and settles exactly
+
+
+def test_stability_setting_maps_to_a_lower_cutoff_when_higher():
+    assert app.stability_to_cutoff(0) > app.stability_to_cutoff(0.7) > app.stability_to_cutoff(1)
+    assert app.stability_to_cutoff(5) == app.stability_to_cutoff(1)  # clamped
 
 
 def test_color_match_moves_swapped_face_toward_live_tone_only_where_swapped():
@@ -203,10 +223,10 @@ def test_process_swaps_only_inside_a_crop_with_shifted_landmarks():
     face = SimpleNamespace(bbox=np.array([300, 200, 400, 320], np.float32),
                            kps=np.array([[320, 230], [380, 230], [350, 260], [325, 290], [375, 290]], np.float32))
     e = app.Engine.__new__(app.Engine)  # skip model loading
-    e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False, smooth_mode=False)
+    e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False, smooth_mode=False, track_face=False)  # fake detector answers in frame coordinates
     e.detector = SimpleNamespace(get=lambda f: [face])
     e.swapper, e.source, e.enhancer = FakeSwapper(), None, None
-    e.raw_on, e.swap_on, e.prev_kps, e.last_bbox, e.since_full = False, True, None, None, 0
+    e.raw_on, e.swap_on, e.kps_filter, e.cm_state, e.last_bbox, e.since_full = False, True, app.KpsFilter(), {}, None, 0
     frame = np.full((720, 1280, 3), 50, np.uint8)
     out, remembered = e.process(frame, None, 0)
     x1, y1, x2, y2 = app.padded_box(face.bbox, 1280, 720)
@@ -295,12 +315,12 @@ def test_find_face_picks_biggest_smooths_and_resets_when_lost():
     e = app.Engine.__new__(app.Engine)
     e.cfg = dict(app.DEFAULTS, track_face=False)
     e.detector = SimpleNamespace(get=lambda f: answers.pop(0))
-    e.last_bbox, e.since_full, e.prev_kps = None, 0, None
+    e.last_bbox, e.since_full, e.kps_filter, e.cm_state = None, 0, app.KpsFilter(), {"stats": 1}
     kps, bbox = e.find_face(np.zeros((400, 400, 3), np.uint8))
     assert bbox[2] == 300 and np.allclose(kps, 150)  # the big face, not the small one
-    assert e.prev_kps is not None and e.last_bbox is not None
+    assert e.kps_filter.x is not None and e.last_bbox is not None
     assert e.find_face(np.zeros((400, 400, 3), np.uint8)) is None  # no faces
-    assert e.prev_kps is None and e.last_bbox is None  # tracking state cleared
+    assert e.kps_filter.x is None and e.last_bbox is None and e.cm_state == {}  # tracking and colour state cleared
 
 
 def test_latest_worker_runs_newest_job_only_and_reports_errors():
@@ -362,10 +382,13 @@ def test_tracking_searches_near_last_face_and_returns_frame_coordinates():
     e = _tracking_engine()
     first = e.detect(frame)[0]
     assert e.detector.shapes[0] == (720, 1280)  # nothing known yet: full frame
+    h, w = e.detector.shapes[1]
+    assert h < 400 and w < 400  # then a crop around the found face, so landmarks come from a crop every time
     e.last_bbox = first.bbox
     second = e.detect(frame)[0]
-    h, w = e.detector.shapes[1]
-    assert h < 400 and w < 400  # a crop around the last face
+    h, w = e.detector.shapes[-1]
+    assert h < 400 and w < 400  # tracking: a crop around the last face
+    assert len(e.detector.shapes) == 3  # no extra full-frame look
     assert np.allclose(second.bbox, first.bbox)  # still reported in full-frame coordinates
     assert np.allclose(second.kps, first.kps)
 
@@ -376,15 +399,16 @@ def test_tracking_falls_back_to_full_frame_when_face_moved_out_and_rechecks_peri
     e = _tracking_engine()
     e.last_bbox = np.array([100, 100, 200, 200], np.float32)  # face is no longer there
     assert len(e.detect(frame)) == 1
-    assert e.detector.shapes[-1] == (720, 1280) and e.since_full == 0  # crop empty, then full frame found it
+    assert (720, 1280) in e.detector.shapes and e.since_full == 0  # crop was empty, so a full-frame look found it
     e.last_bbox = np.array([600, 300, 700, 400], np.float32)
     e.since_full = app.FULL_CHECK_EVERY  # time for a full look
+    before = len(e.detector.shapes)
     e.detect(frame)
-    assert e.detector.shapes[-1] == (720, 1280)
+    assert (720, 1280) in e.detector.shapes[before:]
     off = _tracking_engine(track=False)
     off.last_bbox = np.array([600, 300, 700, 400], np.float32)
     off.detect(frame)
-    assert off.detector.shapes[-1] == (720, 1280)  # tracking off: always full frame
+    assert off.detector.shapes == [(720, 1280)]  # tracking off: always and only full frame
 
 
 def test_preset_roundtrip_ignores_bad_keys_and_types():
@@ -447,6 +471,31 @@ def test_download_update_refuses_a_zip_without_app_py(monkeypatch):
         with pytest.raises(ValueError):
             app.download_update(Path(d))
         assert list(Path(d).iterdir()) == []  # nothing written
+
+
+def test_color_match_state_smooths_stats_over_time_so_colour_does_not_pump():
+    rng = np.random.default_rng(0)
+    orig = np.full((120, 120, 3), 128, np.uint8)
+
+    def pair(live_tone):
+        live = np.clip(rng.normal(live_tone, 6, (60, 60, 3)), 0, 255).astype(np.uint8)
+        fake = np.clip(rng.normal([190, 150, 110], 6, (60, 60, 3)), 0, 255).astype(np.uint8)
+        o, s = orig.copy(), orig.copy()
+        o[30:90, 30:90], s[30:90, 30:90] = live, fake
+        return s, o
+
+    def result(state, tone):
+        s, o = pair(tone)
+        app.color_match(s, o, [20, 20, 100, 100], 1.0, state)
+        return s[40:80, 40:80].mean((0, 1))
+
+    state = {}
+    for _ in range(10):
+        steady = result(state, [130, 160, 190])
+    spiked = result(state, [60, 90, 120])  # one frame where the live tone reads very differently
+    fresh = result({}, [60, 90, 120])
+    # with history the output moves only part of the way toward the odd frame; without it, all the way
+    assert np.abs(spiked - steady).sum() < 0.4 * np.abs(fresh - steady).sum()
 
 
 def test_consent_resets_when_photos_change():
