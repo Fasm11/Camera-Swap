@@ -41,6 +41,8 @@ DEFAULTS = {
     "lost_face": "raw",  # what to send after the grace hold: "raw" or "black"
     "det_size": 320,  # bigger finds small/turned faces better, but is slower
     "sharpen": 0.5,  # unsharp strength on the swapped face (the swap model is 128px, so it is soft); 0 = off
+    "color_match": 0.7,  # 0..1: pull the swapped face's colours toward your live skin tone; 0 = off
+    "stabilize": True,  # smooth landmark jitter so the face does not shimmer
     "enhance": False,  # GFPGAN face enhancer: much sharper, but costs a lot of fps. Needs ENHANCER_PATH
     "enhance_strength": 0.8,  # 0..1 blend of enhanced face over the swapped face
     "hotkey_swap": "f9",
@@ -87,6 +89,38 @@ def sharpen_region(img, bbox, amount):
         return
     roi = img[y1:y2, x1:x2]
     img[y1:y2, x1:x2] = cv2.addWeighted(roi, 1 + amount, cv2.GaussianBlur(roi, (0, 0), 2), -amount, 0)
+
+
+def smooth_kps(prev, new, face_w):
+    """Damp small landmark jitter; follow big moves immediately."""
+    new = np.asarray(new, np.float32)
+    if prev is None:
+        return new
+    move = float(np.linalg.norm(new - prev, axis=1).mean())
+    follow = min(1.0, max(0.35, move / (0.06 * face_w)))
+    return prev + (new - prev) * follow
+
+
+def color_match(swapped, orig, bbox, strength):
+    """Shift the swapped face's LAB mean/std toward the original face's, in place, only where the swap changed pixels."""
+    h, w = swapped.shape[:2]
+    x1, y1 = max(int(bbox[0]), 0), max(int(bbox[1]), 0)
+    x2, y2 = min(int(bbox[2]), w), min(int(bbox[3]), h)
+    if strength <= 0 or x2 - x1 < 16 or y2 - y1 < 16:
+        return
+    s, o = swapped[y1:y2, x1:x2], orig[y1:y2, x1:x2]
+    mask = (np.abs(s.astype(np.int16) - o).max(axis=2) > 8).astype(np.float32)
+    inside = mask > 0.5
+    if inside.sum() < 100:
+        return
+    mask = cv2.GaussianBlur(mask, (0, 0), 5)[:, :, None] * min(strength, 1.0)
+    s_lab = cv2.cvtColor(s, cv2.COLOR_BGR2LAB).astype(np.float32)
+    o_lab = cv2.cvtColor(o, cv2.COLOR_BGR2LAB).astype(np.float32)
+    mu_s, sd_s = s_lab[inside].mean(0), s_lab[inside].std(0) + 1e-3
+    mu_o, sd_o = o_lab[inside].mean(0), o_lab[inside].std(0) + 1e-3
+    fixed = (s_lab - mu_s) * np.clip(sd_o / sd_s, 0.7, 1.4) + mu_o
+    fixed = cv2.cvtColor(np.clip(fixed, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+    swapped[y1:y2, x1:x2] = (s * (1 - mask) + fixed * mask).astype(np.uint8)
 
 
 def enhance_face(session, img, kps, strength):
@@ -192,7 +226,7 @@ class Engine:
         self.cam_index, self.source, self.status = cam_index, source, status
         self.cfg = cfg  # shared with the UI: grace, lost_face, preview apply live
         self.swap_on, self.raw_on = True, False
-        self.preview_frame = None
+        self.preview_frame, self.prev_kps = None, None
         self.stop = threading.Event()
         # detection only: the swapper needs just the landmarks
         self.detector = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"], providers=PROVIDERS)
@@ -265,12 +299,18 @@ class Engine:
         faces = self.detector.get(frame)
         if faces:
             biggest = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
+            if self.cfg["stabilize"]:
+                biggest.kps = self.prev_kps = smooth_kps(self.prev_kps, biggest.kps, biggest.bbox[2] - biggest.bbox[0])
+            orig = frame.copy() if self.cfg["color_match"] > 0 else None
             swapped = self.swapper.get(frame, biggest, self.source, paste_back=True)
+            if orig is not None:
+                color_match(swapped, orig, biggest.bbox, self.cfg["color_match"])
             if self.cfg["enhance"] and self.enhancer:
                 enhance_face(self.enhancer, swapped, biggest.kps, self.cfg["enhance_strength"])
             else:
                 sharpen_region(swapped, biggest.bbox, self.cfg["sharpen"])
             return swapped, swapped
+        self.prev_kps = None  # face lost: do not smooth toward an old position
         if last_good is not None and time.time() - last_good_t < self.cfg["grace_seconds"]:
             return last_good, None
         return (np.zeros_like(frame) if self.cfg["lost_face"] == "black" else frame), None
@@ -335,6 +375,8 @@ class App:
             "lost_face": tk.StringVar(value=self.cfg["lost_face"]),
             "det_size": tk.StringVar(value=str(self.cfg["det_size"])),
             "sharpen": tk.DoubleVar(value=self.cfg["sharpen"]),
+            "color_match": tk.DoubleVar(value=self.cfg["color_match"]),
+            "stabilize": tk.BooleanVar(value=self.cfg["stabilize"]),
             "enhance": tk.BooleanVar(value=self.cfg["enhance"]),
             "enhance_strength": tk.DoubleVar(value=self.cfg["enhance_strength"]),
             "hotkey_swap": tk.StringVar(value=self.cfg["hotkey_swap"]),
@@ -349,6 +391,8 @@ class App:
             ("When face stays lost", ttk.Combobox(f, textvariable=v["lost_face"], values=["raw", "black"], state="readonly")),
             ("Detection size (next Start)", ttk.Combobox(f, textvariable=v["det_size"], values=["320", "480", "640"], state="readonly")),
             ("Face sharpening (0 = off)", ttk.Spinbox(f, textvariable=v["sharpen"], from_=0, to=2, increment=0.1, width=6)),
+            ("Colour match to live face (0 = off)", ttk.Spinbox(f, textvariable=v["color_match"], from_=0, to=1, increment=0.1, width=6)),
+            ("Stabilize face (less shimmer)", ttk.Checkbutton(f, variable=v["stabilize"])),
             ("Face enhancer (slow, needs model)", ttk.Checkbutton(f, variable=v["enhance"])),
             ("Enhancer strength (0-1)", ttk.Spinbox(f, textvariable=v["enhance_strength"], from_=0, to=1, increment=0.1, width=6)),
             ("Hotkey: swap on/off", ttk.Entry(f, textvariable=v["hotkey_swap"], width=10)),
@@ -371,6 +415,8 @@ class App:
                 "lost_face": v["lost_face"].get(),
                 "det_size": int(v["det_size"].get()),
                 "sharpen": max(0.0, float(v["sharpen"].get())),
+                "color_match": min(1.0, max(0.0, float(v["color_match"].get()))),
+                "stabilize": v["stabilize"].get(),
                 "enhance": v["enhance"].get(),
                 "enhance_strength": min(1.0, max(0.0, float(v["enhance_strength"].get()))),
                 "hotkey_swap": v["hotkey_swap"].get().strip().lower(),

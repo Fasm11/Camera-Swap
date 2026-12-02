@@ -98,6 +98,33 @@ def test_latest_frame_skips_stale_frames():
     assert app.LatestFrame(type("Dead", (), {"read": lambda s: (False, None)})()).get(0.05) is None
 
 
+def test_smooth_kps_damps_jitter_but_follows_real_moves():
+    prev = np.array([[100, 100]] * 5, np.float32)
+    assert (app.smooth_kps(None, prev, 200) == prev).all()
+    jitter = app.smooth_kps(prev, prev + 1.0, 200)  # 1 px wobble on a 200 px face
+    assert 0 < np.abs(jitter - prev).max() < 1.0  # only part of the wobble passes
+    big = app.smooth_kps(prev, prev + 40.0, 200)  # real head move
+    assert np.allclose(big, prev + 40.0)
+
+
+def test_color_match_moves_swapped_face_toward_live_tone_only_where_swapped():
+    rng = np.random.default_rng(0)
+    orig = np.full((120, 120, 3), 128, np.uint8)
+    live = np.clip(rng.normal([130, 160, 190], 6, (60, 60, 3)), 0, 255).astype(np.uint8)  # warm skin
+    fake = np.clip(rng.normal([190, 150, 110], 6, (60, 60, 3)), 0, 255).astype(np.uint8)  # cool tone
+    orig[30:90, 30:90] = live
+    swapped = orig.copy()
+    swapped[30:90, 30:90] = fake
+    before = np.abs(swapped[40:80, 40:80].mean((0, 1)) - live[10:50, 10:50].mean((0, 1))).sum()
+    app.color_match(swapped, orig, [20, 20, 100, 100], 1.0)
+    after = np.abs(swapped[40:80, 40:80].mean((0, 1)) - live[10:50, 10:50].mean((0, 1))).sum()
+    assert after < before / 3
+    assert (swapped[:15] == 128).all()  # background untouched
+    clean = swapped.copy()
+    app.color_match(clean, orig, [20, 20, 100, 100], 0)
+    assert (clean == swapped).all()  # strength 0 is a no-op
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)
