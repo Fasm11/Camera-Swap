@@ -185,6 +185,39 @@ def test_virtual_camera_is_optional(monkeypatch):
     assert app.Engine.try_open_cam(off, 0) is None
 
 
+def test_padded_box_grows_and_clips():
+    assert app.padded_box([100, 100, 200, 200], 1000, 1000) == (40, 40, 260, 260)
+    assert app.padded_box([0, 0, 50, 50], 60, 60) == (0, 0, 60, 60)  # clipped to the frame
+
+
+def test_process_swaps_only_inside_a_crop_with_shifted_landmarks():
+    from types import SimpleNamespace
+
+    seen = {}
+
+    class FakeSwapper:
+        def get(self, img, face, source, paste_back):
+            seen["shape"], seen["kps"] = img.shape, face.kps.copy()
+            return img + 10  # visible change, same size as the crop it was given
+
+    face = SimpleNamespace(bbox=np.array([300, 200, 400, 320], np.float32),
+                           kps=np.array([[320, 230], [380, 230], [350, 260], [325, 290], [375, 290]], np.float32))
+    e = app.Engine.__new__(app.Engine)  # skip model loading
+    e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False)
+    e.detector = SimpleNamespace(get=lambda f: [face])
+    e.swapper, e.source, e.enhancer = FakeSwapper(), None, None
+    e.raw_on, e.swap_on, e.prev_kps = False, True, None
+    frame = np.full((720, 1280, 3), 50, np.uint8)
+    out, remembered = e.process(frame, None, 0)
+    x1, y1, x2, y2 = app.padded_box(face.bbox, 1280, 720)
+    assert seen["shape"][:2] == (y2 - y1, x2 - x1)  # swapper never saw the whole frame
+    assert np.allclose(seen["kps"], np.array([[320, 230], [380, 230], [350, 260], [325, 290], [375, 290]]) - [x1, y1])
+    assert (out[y1:y2, x1:x2] == 60).all()
+    assert (out[:y1] == 50).all() and (out[:, :x1] == 50).all() and (out[:, x2:] == 50).all()
+    assert (frame == 50).all()  # the camera frame itself is never edited
+    assert remembered is out
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)

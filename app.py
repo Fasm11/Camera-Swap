@@ -129,6 +129,13 @@ def sharpen_region(img, bbox, amount):
     img[y1:y2, x1:x2] = cv2.addWeighted(roi, 1 + amount, cv2.GaussianBlur(roi, (0, 0), 2), -amount, 0)
 
 
+def padded_box(bbox, w, h, pad=0.6):
+    """Face box grown by `pad` of its size on every side (room for the swap's blend and the enhancer's wider crop), clipped to the frame."""
+    bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    return (max(int(bbox[0] - pad * bw), 0), max(int(bbox[1] - pad * bh), 0),
+            min(int(bbox[2] + pad * bw), w), min(int(bbox[3] + pad * bh), h))
+
+
 def smooth_kps(prev, new, face_w):
     """Damp small landmark jitter; follow big moves immediately."""
     new = np.asarray(new, np.float32)
@@ -371,15 +378,23 @@ class Engine:
             biggest = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
             if self.cfg["stabilize"]:
                 biggest.kps = self.prev_kps = smooth_kps(self.prev_kps, biggest.kps, biggest.bbox[2] - biggest.bbox[0])
-            orig = frame.copy() if self.cfg["color_match"] > 0 else None
-            swapped = self.swapper.get(frame, biggest, self.source, paste_back=True)
+            # Work on a crop around the face: the swapper's paste-back warps and blends whole images,
+            # so its cost scales with image size. On the crop it scales with face size.
+            x1, y1, x2, y2 = padded_box(biggest.bbox, frame.shape[1], frame.shape[0])
+            crop = frame[y1:y2, x1:x2]
+            local = Face(kps=np.asarray(biggest.kps, np.float32) - [x1, y1])
+            bbox = np.asarray(biggest.bbox, np.float32) - [x1, y1, x1, y1]
+            orig = crop.copy() if self.cfg["color_match"] > 0 else None
+            swapped = self.swapper.get(crop, local, self.source, paste_back=True)
             if orig is not None:
-                color_match(swapped, orig, biggest.bbox, self.cfg["color_match"])
+                color_match(swapped, orig, bbox, self.cfg["color_match"])
             if self.cfg["enhance"] and self.enhancer:
-                enhance_face(self.enhancer, swapped, biggest.kps, self.cfg["enhance_strength"])
+                enhance_face(self.enhancer, swapped, local.kps, self.cfg["enhance_strength"])
             else:
-                sharpen_region(swapped, biggest.bbox, self.cfg["sharpen"])
-            return swapped, swapped
+                sharpen_region(swapped, bbox, self.cfg["sharpen"])
+            out = frame.copy()  # the camera frame may be handed out twice, so never edit it in place
+            out[y1:y2, x1:x2] = swapped
+            return out, out
         self.prev_kps = None  # face lost: do not smooth toward an old position
         if last_good is not None and time.time() - last_good_t < self.cfg["grace_seconds"]:
             return last_good, None
@@ -403,6 +418,7 @@ class App:
         self.last_status = self.last_error = ""
         self.recog, self.switching = None, False
         self.out_win = self.out_label = None
+        self.last_out = self.last_prev = None
         self.hotkeys = []
         self.root = tk.Tk()
         self.root.title("Face Swap Filter")
@@ -627,17 +643,20 @@ class App:
 
     # --- Preview
     def tick_preview(self):
-        if self.out_win and self.engine and self.engine.output_frame is not None:
-            self.tick_output(self.engine.output_frame)
+        out = self.engine.output_frame if self.engine else None
+        if self.out_win and out is not None and out is not self.last_out:
+            self.last_out = out  # skip the conversion when the engine has not produced a new frame
+            self.tick_output(out)
         frame = self.engine.preview_frame if self.engine else None
-        if frame is not None:
+        if frame is not None and frame is not self.last_prev:
+            self.last_prev = frame
             h, w = frame.shape[:2]
             small = cv2.resize(frame, (self.PREVIEW_W, self.PREVIEW_W * h // w))
             self.photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
             self.preview.config(image=self.photo, text="", width=0)
-        elif self.preview.cget("image"):
+        elif frame is None and self.preview.cget("image"):
             self.preview.config(image="", text="Preview appears here", width=self.PREVIEW_W // 8)
-        self.root.after(66, self.tick_preview)
+        self.root.after(33 if self.out_win else 66, self.tick_preview)  # the shared window should look smooth
 
     # --- Start / stop
     def set_status(self, text):
