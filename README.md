@@ -1,0 +1,27 @@
+# Face Swap Filter
+
+Live camera in, your face swapped for a Target Face, out through a Virtual Camera that Discord can use.
+Personal use only: the insightface pretrained models are non-commercial. Only use faces of people who agreed.
+
+## Install (Windows 10/11)
+
+1. Install [Python 3.12](https://www.python.org/downloads/). Tick "Add python.exe to PATH".
+2. Install [OBS Studio](https://obsproject.com/). It provides the virtual camera driver. Do not start OBS's own virtual camera.
+3. Put `inswapper_128.onnx` (sent to you separately) into the `models` folder.
+4. Double-click `install.bat`. It sets everything up (a few GB, a few minutes). An NVIDIA GPU is strongly recommended; without one it runs on CPU at a few fps.
+
+## Use
+
+1. Make a folder `faces\<name>\` and put 1 to 10 photos of one person in it (front, plus sides if you have them). Each photo needs exactly one clear face.
+2. Double-click `run.bat`. Pick the camera and face, click Start. Confirm consent once per folder. The first Start downloads more models.
+3. In Discord: Settings, Voice & Video, Camera: "OBS Virtual Camera".
+4. **F9** swap on/off (off sends black). **F10** Raw Feed on/off.
+
+No face in frame: holds the last swapped frame for 0.5 s, then shows the Raw Feed. Below 15 fps it drops from 1280x720 to 960x540.
+
+## Tests
+
+```powershell
+pip install pytest
+python -m pytest test_app.py
+```

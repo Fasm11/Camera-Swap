@@ -1,0 +1,6 @@
+numpy
+opencv-python
+pyvirtualcam
+keyboard
+pillow
+insightface
