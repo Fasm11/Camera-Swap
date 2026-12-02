@@ -8,6 +8,7 @@ import threading
 import time
 import tkinter as tk
 import traceback
+import urllib.request
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -26,6 +27,8 @@ FACES_DIR = ROOT / "faces"
 SWAPPER_PATH = ROOT / "models" / "inswapper_128.onnx"
 ENHANCER_PATH = ROOT / "models" / "GFPGANv1.4.onnx"  # optional
 SETTINGS_PATH = ROOT / "settings.json"
+VERSION_PATH = ROOT / "VERSION"  # bump this on every push so testers see "update available"
+VERSION_URL = "https://raw.githubusercontent.com/Fasm11/Camera-Swap/main/VERSION"
 # 5 landmark positions of an FFHQ-aligned 512px face (what GFPGAN expects), as fractions of the crop
 FFHQ_512 = np.array([[0.37691676, 0.46864664], [0.62285697, 0.46912813], [0.50123859, 0.61331904],
                      [0.39308822, 0.72541100], [0.61150205, 0.72490465]], np.float32) * 512
@@ -42,6 +45,9 @@ DEFAULTS = {
     "lost_face": "raw",  # what to send after the grace hold: "raw" or "black"
     "det_size": 320,  # bigger finds small/turned faces better, but is slower
     "sharpen": 0.5,  # unsharp strength on the swapped face (the swap model is 128px, so it is soft); 0 = off
+    "mirror": False,  # flip the output left-right
+    "check_updates": True,  # ask GitHub for the latest VERSION on start (the only network call the app makes itself)
+    "hotkey_next_face": "f11",
     "color_match": 0.7,  # 0..1: pull the swapped face's colours toward your live skin tone; 0 = off
     "stabilize": True,  # smooth landmark jitter so the face does not shimmer
     "enhance": False,  # GFPGAN face enhancer: much sharper, but costs a lot of fps. Needs ENHANCER_PATH
@@ -72,6 +78,34 @@ def load_settings(path=SETTINGS_PATH):
 
 def save_settings(cfg, path=SETTINGS_PATH):
     Path(path).write_text(json.dumps(cfg, indent=2))
+
+
+def camera_list():
+    """[(DirectShow index, name)]. Hides our own output (OBS Virtual Camera) so it cannot be picked as the input."""
+    try:
+        from pygrabber.dshow_graph import FilterGraph
+        names = FilterGraph().get_input_devices()
+    except Exception:  # pygrabber missing or COM problem: fall back to plain numbers
+        names = [f"Camera {i}" for i in range(5)]
+    return [(i, n) for i, n in enumerate(names) if "virtual camera" not in n.lower()]
+
+
+def is_newer(remote, local):
+    """True if dotted version `remote` is higher than `local`. Anything unparseable counts as not newer."""
+    try:
+        return tuple(map(int, remote.strip().split("."))) > tuple(map(int, local.strip().split(".")))
+    except ValueError:
+        return False
+
+
+def read_version():
+    try:
+        return VERSION_PATH.read_text().strip()
+    except OSError:
+        return "0"
+
+
+VERSION = read_version()
 
 
 def parse_size(s):
@@ -290,6 +324,8 @@ class Engine:
                 if frame is None:
                     continue
                 t0 = time.perf_counter()
+                if self.cfg["mirror"]:
+                    frame = cv2.flip(frame, 1)
                 w, h = parse_size(SIZES[size_i])
                 if frame.shape[1] != w:  # camera ignored the requested size
                     frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
@@ -356,6 +392,7 @@ class App:
         self.cfg = load_settings()
         self.engine = None
         self.last_status = self.last_error = ""
+        self.recog, self.switching = None, False
         self.hotkeys = []
         self.root = tk.Tk()
         self.root.title("Face Swap Filter")
@@ -370,11 +407,15 @@ class App:
         self.bind_hotkeys()
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         self.tick_preview()
+        if self.cfg["check_updates"]:
+            threading.Thread(target=self.check_update, daemon=True).start()
 
     # --- Main tab
     def build_main(self, f):
-        self.cam = ttk.Combobox(f, values=[f"Camera {i}" for i in range(5)], state="readonly")
-        self.cam.current(min(self.cfg["camera"], 4))
+        self.cams = camera_list()
+        self.cam = ttk.Combobox(f, values=[n for _, n in self.cams], state="readonly")
+        known = [i for i, _ in self.cams]
+        self.cam.current(known.index(self.cfg["camera"]) if self.cfg["camera"] in known else 0)
         self.face = ttk.Combobox(f, values=self.face_names(), state="readonly")
         if self.cfg["face"] in self.face["values"]:
             self.face.set(self.cfg["face"])
@@ -386,12 +427,15 @@ class App:
         ctl = ttk.Frame(f)
         ttk.Button(ctl, text="Swap on/off", command=lambda: self.engine and self.engine.toggle_swap()).pack(side="left", expand=True, fill="x")
         ttk.Button(ctl, text="Raw Feed on/off", command=lambda: self.engine and self.engine.toggle_raw()).pack(side="left", expand=True, fill="x")
+        ttk.Button(ctl, text="Next face", command=self.cycle_face).pack(side="left", expand=True, fill="x")
         self.preview = ttk.Label(f, text="Preview appears here", anchor="center", relief="sunken")
         self.preview.config(width=self.PREVIEW_W // 8)
         self.msg = tk.StringVar(value="Put photos in faces/<name>/ then pick one.")
         for wdg in (ttk.Label(f, text="Camera"), self.cam, ttk.Label(f, text="Face"), self.face, row, self.btn, ctl, self.preview, dbg):
             wdg.pack(pady=3, fill="x")
         ttk.Label(f, textvariable=self.msg, wraplength=self.PREVIEW_W).pack(pady=3, fill="x")
+        self.ver = tk.StringVar(value=f"Version {VERSION}")
+        ttk.Label(f, textvariable=self.ver, foreground="gray").pack(pady=(3, 0), fill="x")
 
     # --- Settings tab
     def build_settings(self, f):
@@ -404,6 +448,9 @@ class App:
             "sharpen": tk.DoubleVar(value=self.cfg["sharpen"]),
             "color_match": tk.DoubleVar(value=self.cfg["color_match"]),
             "stabilize": tk.BooleanVar(value=self.cfg["stabilize"]),
+            "mirror": tk.BooleanVar(value=self.cfg["mirror"]),
+            "check_updates": tk.BooleanVar(value=self.cfg["check_updates"]),
+            "hotkey_next_face": tk.StringVar(value=self.cfg["hotkey_next_face"]),
             "enhance": tk.BooleanVar(value=self.cfg["enhance"]),
             "enhance_strength": tk.DoubleVar(value=self.cfg["enhance_strength"]),
             "hotkey_swap": tk.StringVar(value=self.cfg["hotkey_swap"]),
@@ -420,10 +467,13 @@ class App:
             ("Face sharpening (0 = off)", ttk.Spinbox(f, textvariable=v["sharpen"], from_=0, to=2, increment=0.1, width=6)),
             ("Colour match to live face (0 = off)", ttk.Spinbox(f, textvariable=v["color_match"], from_=0, to=1, increment=0.1, width=6)),
             ("Stabilize face (less shimmer)", ttk.Checkbutton(f, variable=v["stabilize"])),
+            ("Mirror output (flip left-right)", ttk.Checkbutton(f, variable=v["mirror"])),
+            ("Check GitHub for updates on start", ttk.Checkbutton(f, variable=v["check_updates"])),
             ("Face enhancer (slow, needs model)", ttk.Checkbutton(f, variable=v["enhance"])),
             ("Enhancer strength (0-1)", ttk.Spinbox(f, textvariable=v["enhance_strength"], from_=0, to=1, increment=0.1, width=6)),
             ("Hotkey: swap on/off", ttk.Entry(f, textvariable=v["hotkey_swap"], width=10)),
             ("Hotkey: Raw Feed", ttk.Entry(f, textvariable=v["hotkey_raw"], width=10)),
+            ("Hotkey: next face", ttk.Entry(f, textvariable=v["hotkey_next_face"], width=10)),
             ("Show preview (costs some fps)", ttk.Checkbutton(f, variable=v["preview"])),
         ]
         for i, (label, wdg) in enumerate(rows):
@@ -444,13 +494,16 @@ class App:
                 "sharpen": max(0.0, float(v["sharpen"].get())),
                 "color_match": min(1.0, max(0.0, float(v["color_match"].get()))),
                 "stabilize": v["stabilize"].get(),
+                "mirror": v["mirror"].get(),
+                "check_updates": v["check_updates"].get(),
+                "hotkey_next_face": v["hotkey_next_face"].get().strip().lower(),
                 "enhance": v["enhance"].get(),
                 "enhance_strength": min(1.0, max(0.0, float(v["enhance_strength"].get()))),
                 "hotkey_swap": v["hotkey_swap"].get().strip().lower(),
                 "hotkey_raw": v["hotkey_raw"].get().strip().lower(),
                 "preview": v["preview"].get(),
             }
-            for k in ("hotkey_swap", "hotkey_raw"):
+            for k in ("hotkey_swap", "hotkey_raw", "hotkey_next_face"):
                 keyboard.parse_hotkey(new[k])  # raises ValueError on a bad key name
         except (ValueError, tk.TclError) as e:
             messagebox.showerror("Settings", f"Invalid value: {e}")
@@ -461,7 +514,7 @@ class App:
         self.msg.set("Settings saved. Resolution and detection size apply on next Start.")
 
     def persist(self):
-        self.cfg["camera"] = int(self.cam.get().split()[-1])
+        self.cfg["camera"] = self.cams[self.cam.current()][0]
         self.cfg["face"] = self.face.get()
         save_settings(self.cfg)
 
@@ -471,6 +524,7 @@ class App:
         self.hotkeys = [
             keyboard.add_hotkey(self.cfg["hotkey_swap"], lambda: self.engine and self.engine.toggle_swap()),
             keyboard.add_hotkey(self.cfg["hotkey_raw"], lambda: self.engine and self.engine.toggle_raw()),
+            keyboard.add_hotkey(self.cfg["hotkey_next_face"], self.cycle_face),
         ]
 
     # --- Faces
@@ -479,6 +533,43 @@ class App:
 
     def refresh_faces(self):
         self.face["values"] = self.face_names()
+
+    def cycle_face(self):
+        """Switch the running swap to the next face folder that already has its Consent Tick."""
+        if not self.engine or self.switching:
+            return
+        self.switching = True  # loading photos takes a moment; ignore presses meanwhile
+        threading.Thread(target=self._cycle_face, daemon=True).start()
+
+    def _cycle_face(self):
+        try:
+            names = [n for n in self.face_names() if has_consent(FACES_DIR / n)]
+            if len(names) < 2:
+                self.set_status("Next face needs 2+ faces that you already started once (consent given).")
+                return
+            cur = self.face.get()
+            nxt = names[(names.index(cur) + 1) % len(names)] if cur in names else names[0]
+            source, _ = load_face_set(FACES_DIR / nxt, self.recog)
+            if source is None:
+                self.set_status(f"No usable photo in '{nxt}'.")
+                return
+            if self.engine:
+                self.engine.source = source
+                self.root.after(0, self.face.set, nxt)
+                self.set_status(f"Face: {nxt}")
+        except Exception as e:  # never let a hotkey thread die silently
+            self.last_error = traceback.format_exc()
+            self.set_status(f"Error: {e}")
+        finally:
+            self.switching = False
+
+    def check_update(self):
+        try:
+            remote = urllib.request.urlopen(VERSION_URL, timeout=4).read().decode()
+        except (OSError, ValueError):
+            return  # offline or repo private: say nothing
+        if is_newer(remote, VERSION):
+            self.root.after(0, self.ver.set, f"Version {VERSION}. New version {remote.strip()} available: close the app and run update.bat")
 
     # --- Preview
     def tick_preview(self):
@@ -527,6 +618,7 @@ class App:
             eng = Engine(self.cfg["camera"], None, self.set_status, self.cfg)
             recog = FaceAnalysis(name="buffalo_l", allowed_modules=["detection", "recognition"], providers=PROVIDERS)
             recog.prepare(ctx_id=0, det_size=(640, 640))
+            self.recog = recog  # kept so "Next face" can load another Face Set while running
             eng.source, problems = load_face_set(folder, recog)
             if problems:
                 self.root.after(0, messagebox.showwarning, "Photo notes", "\n".join(problems))

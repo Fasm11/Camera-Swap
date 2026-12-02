@@ -27,9 +27,10 @@ Double-click `update.bat`. It downloads the latest version from GitHub and repla
 1. Make a folder `faces\<name>\` and put 1 to 10 photos of one person in it (front, plus sides if you have them). Each photo needs exactly one face the app can find. Blurry photos are accepted (you get a note), but sharper ones give a better likeness.
 2. Double-click `run.bat`. Pick the camera and face, click Start. Confirm consent once per folder. The first Start downloads more models.
 3. In Discord: Settings, Voice & Video, Camera: "OBS Virtual Camera".
-4. **F9** swap on/off (off sends black). **F10** Raw Feed on/off. The same two buttons are in the window.
+4. **F9** swap on/off (off sends black). **F10** Raw Feed on/off. **F11** switches to the next face while running (only faces you have already started once, so consent is given). The same buttons are in the window. The camera list shows device names; OBS Virtual Camera is hidden so you cannot pick your own output.
+5. The window shows the version. On start it asks GitHub once if a newer `VERSION` exists and tells you to run `update.bat`. Turn that off with **Check GitHub for updates** in Settings.
 
-The **Settings** tab (saved in `settings.json`): resolution, auto-lower resolution below 15 fps, how long to hold the last frame when the face is lost, what to send after that (`raw` = your real face, `black` = hide it), detection size (bigger finds turned faces better but is slower), hotkeys, and the preview. Resolution and detection size apply on the next Start.
+The **Settings** tab (saved in `settings.json`): resolution, auto-lower resolution below 15 fps, how long to hold the last frame when the face is lost, what to send after that (`raw` = your real face, `black` = hide it), detection size (bigger finds turned faces better but is slower), mirror output, hotkeys, and the preview. Resolution and detection size apply on the next Start.
 
 **Face enhancer (optional):** much sharper face, but it uses a lot of GPU and lowers fps. Put `GFPGANv1.4.onnx` into `models` (find it yourself, like `inswapper_128.onnx`; it is not bundled), restart the app, then tick **Face enhancer** in Settings. Use **Enhancer strength** to blend it in (0.6-0.9 looks natural). While it is on, plain sharpening is skipped. If it is ticked but the file is missing, the status line says so.
 

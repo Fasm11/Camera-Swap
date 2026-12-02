@@ -155,6 +155,25 @@ def test_debug_info_has_facts_and_hides_face_name():
     assert str(Path.home()) not in app.debug_info(cfg, "", err)
 
 
+def test_is_newer_compares_numbers_not_text():
+    assert app.is_newer("1.10", "1.9")  # text compare would say no
+    assert app.is_newer("2.0", "1.9.9")
+    assert not app.is_newer("1.1", "1.1")
+    assert not app.is_newer("1.0", "1.1")
+    assert not app.is_newer("<html>404</html>", "1.1")  # junk from a bad page is ignored
+    assert not app.is_newer("", "1.1")
+
+
+def test_version_file_is_valid_and_read():
+    assert app.is_newer(app.VERSION, "0")  # VERSION file parses and is above the "0" fallback
+
+
+def test_camera_list_hides_our_own_virtual_camera():
+    names = [n for _, n in app.camera_list()]
+    assert names  # at least the fallback list
+    assert not any("virtual camera" in n.lower() for n in names)
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)

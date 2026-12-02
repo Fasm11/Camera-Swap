@@ -4,3 +4,4 @@ pyvirtualcam
 keyboard
 pillow
 insightface
+pygrabber
