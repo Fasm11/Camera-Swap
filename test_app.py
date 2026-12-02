@@ -125,6 +125,25 @@ def test_color_match_moves_swapped_face_toward_live_tone_only_where_swapped():
     assert (clean == swapped).all()  # strength 0 is a no-op
 
 
+def test_blurry_photo_is_used_with_a_note_and_limit_still_applies():
+    import cv2
+
+    class OneFace:
+        def get(self, img):
+            return [type("F", (), {"embedding": np.array([1.0, 2.0, 3.0])})()]
+
+    with tempfile.TemporaryDirectory() as d:
+        folder = Path(d)
+        cv2.imwrite(str(folder / "flat.png"), np.full((64, 64, 3), 128, np.uint8))  # zero sharpness
+        source, notes = app.load_face_set(folder, OneFace())
+        assert source is not None  # was rejected before
+        assert len(notes) == 1 and "blurry" in notes[0] and "used anyway" in notes[0]
+        for i in range(app.MAX_PHOTOS + 1):
+            cv2.imwrite(str(folder / f"p{i:02d}.png"), np.full((64, 64, 3), 128, np.uint8))
+        _, notes = app.load_face_set(folder, OneFace())
+        assert sum("photo limit" in n for n in notes) == 2  # 12 photos, 10 used
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)

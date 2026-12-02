@@ -20,7 +20,7 @@ Double-click `update.bat`. It downloads the latest version from GitHub and repla
 
 ## Use
 
-1. Make a folder `faces\<name>\` and put 1 to 10 photos of one person in it (front, plus sides if you have them). Each photo needs exactly one clear face.
+1. Make a folder `faces\<name>\` and put 1 to 10 photos of one person in it (front, plus sides if you have them). Each photo needs exactly one face the app can find. Blurry photos are accepted (you get a note), but sharper ones give a better likeness.
 2. Double-click `run.bat`. Pick the camera and face, click Start. Confirm consent once per folder. The first Start downloads more models.
 3. In Discord: Settings, Voice & Video, Camera: "OBS Virtual Camera".
 4. **F9** swap on/off (off sends black). **F10** Raw Feed on/off. The same two buttons are in the window.

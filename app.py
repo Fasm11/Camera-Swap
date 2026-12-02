@@ -166,11 +166,12 @@ def mean_identity(embeddings):
 
 def load_face_set(folder, analyser):
     """Return (source Face, list of rejection messages). Source is None if no photo usable."""
-    embeddings, problems = [], []
+    embeddings, problems, seen = [], [], 0
     for p in sorted(folder.iterdir()):
         if p.suffix.lower() not in PHOTO_EXT:
             continue
-        if len(embeddings) + len(problems) >= MAX_PHOTOS:
+        seen += 1
+        if seen > MAX_PHOTOS:
             problems.append(f"{p.name}: over the {MAX_PHOTOS} photo limit, ignored")
             continue
         img = cv2.imdecode(np.fromfile(str(p), np.uint8), cv2.IMREAD_COLOR)
@@ -179,9 +180,9 @@ def load_face_set(folder, analyser):
             problems.append(f"{p.name}: cannot read file")
         elif len(faces) != 1:
             problems.append(f"{p.name}: needs exactly one face, found {len(faces)}")
-        elif cv2.Laplacian(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var() < 20:
-            problems.append(f"{p.name}: too blurry")
         else:
+            if cv2.Laplacian(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var() < 20:
+                problems.append(f"{p.name}: blurry, used anyway (a sharper photo gives a better likeness)")
             embeddings.append(faces[0].embedding)
     if not embeddings:
         return None, problems
@@ -496,7 +497,7 @@ class App:
             recog.prepare(ctx_id=0, det_size=(640, 640))
             eng.source, problems = load_face_set(folder, recog)
             if problems:
-                self.root.after(0, messagebox.showwarning, "Photos skipped", "\n".join(problems))
+                self.root.after(0, messagebox.showwarning, "Photo notes", "\n".join(problems))
             if eng.source is None:
                 raise ValueError("No usable photo in that folder.")
         except Exception as e:  # show any setup failure in the window, not a dead thread
