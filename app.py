@@ -7,6 +7,7 @@ import os
 import threading
 import time
 import tkinter as tk
+import traceback
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -140,6 +141,29 @@ def enhance_face(session, img, kps, strength):
     out = cv2.warpAffine(out.astype(np.float32), inv, (w, h))
     alpha = cv2.warpAffine(mask, inv, (w, h))[:, :, None] * min(strength, 1.0)
     img[:] = (img * (1 - alpha) + out * alpha).astype(np.uint8)
+
+
+def debug_info(cfg, status, error):
+    """Plain-text report a tester can paste. Leaves out the face folder name and the home folder path."""
+    import platform
+    import subprocess
+    try:
+        gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=5).stdout.strip() or "none reported"
+    except (OSError, subprocess.SubprocessError):
+        gpu = "nvidia-smi not found"
+    shown = {k: v for k, v in cfg.items() if k != "face"}
+    return "\n".join([
+        f"Windows: {platform.platform()}",
+        f"Python: {platform.python_version()}",
+        f"GPU: {gpu}",
+        f"onnxruntime {onnxruntime.__version__}: {onnxruntime.get_available_providers()}",
+        f"OpenCV {cv2.__version__}, pyvirtualcam {pyvirtualcam.__version__}",
+        f"Swap model present: {SWAPPER_PATH.exists()}, enhancer model present: {ENHANCER_PATH.exists()}",
+        f"Settings: {json.dumps(shown)}",
+        f"Last status: {status or '-'}",
+        f"Last error: {(error or '-').replace(str(Path.home()), '~')}",  # tracebacks hold the Windows user name
+    ])
 
 
 # ---------- Face Set ----------
@@ -331,6 +355,7 @@ class App:
         FACES_DIR.mkdir(exist_ok=True)
         self.cfg = load_settings()
         self.engine = None
+        self.last_status = self.last_error = ""
         self.hotkeys = []
         self.root = tk.Tk()
         self.root.title("Face Swap Filter")
@@ -357,13 +382,14 @@ class App:
         ttk.Button(row, text="Refresh faces", command=self.refresh_faces).pack(side="left", expand=True, fill="x")
         ttk.Button(row, text="Open faces folder", command=lambda: os.startfile(FACES_DIR)).pack(side="left", expand=True, fill="x")
         self.btn = ttk.Button(f, text="Start", command=self.toggle)
+        dbg = ttk.Button(f, text="Copy debug info", command=self.copy_debug)
         ctl = ttk.Frame(f)
         ttk.Button(ctl, text="Swap on/off", command=lambda: self.engine and self.engine.toggle_swap()).pack(side="left", expand=True, fill="x")
         ttk.Button(ctl, text="Raw Feed on/off", command=lambda: self.engine and self.engine.toggle_raw()).pack(side="left", expand=True, fill="x")
         self.preview = ttk.Label(f, text="Preview appears here", anchor="center", relief="sunken")
         self.preview.config(width=self.PREVIEW_W // 8)
         self.msg = tk.StringVar(value="Put photos in faces/<name>/ then pick one.")
-        for wdg in (ttk.Label(f, text="Camera"), self.cam, ttk.Label(f, text="Face"), self.face, row, self.btn, ctl, self.preview):
+        for wdg in (ttk.Label(f, text="Camera"), self.cam, ttk.Label(f, text="Face"), self.face, row, self.btn, ctl, self.preview, dbg):
             wdg.pack(pady=3, fill="x")
         ttk.Label(f, textvariable=self.msg, wraplength=self.PREVIEW_W).pack(pady=3, fill="x")
 
@@ -468,7 +494,13 @@ class App:
 
     # --- Start / stop
     def set_status(self, text):
+        self.last_status = text
         self.root.after(0, self.msg.set, text)
+
+    def copy_debug(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(debug_info(self.cfg, self.last_status, self.last_error))
+        self.msg.set("Debug info copied. Paste it in a message.")
 
     def toggle(self):
         if self.engine:
@@ -501,12 +533,17 @@ class App:
             if eng.source is None:
                 raise ValueError("No usable photo in that folder.")
         except Exception as e:  # show any setup failure in the window, not a dead thread
+            self.last_error = traceback.format_exc()
             self.set_status(f"Error: {e}")
             self.root.after(0, lambda: self.btn.config(state="normal"))
             return
         self.engine = eng
         self.root.after(0, lambda: self.btn.config(text="Stop", state="normal"))
-        eng.run()
+        try:
+            eng.run()
+        except Exception as e:  # a crash mid-run must show up in the window and the debug report
+            self.last_error = traceback.format_exc()
+            self.set_status(f"Error: {e}")
         self.engine = None
         self.root.after(0, lambda: self.btn.config(text="Start", state="normal"))
 

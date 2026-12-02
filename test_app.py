@@ -144,6 +144,17 @@ def test_blurry_photo_is_used_with_a_note_and_limit_still_applies():
         assert sum("photo limit" in n for n in notes) == 2  # 12 photos, 10 used
 
 
+def test_debug_info_has_facts_and_hides_face_name():
+    cfg = dict(app.DEFAULTS, face="Secret Person")
+    text = app.debug_info(cfg, "swap 28 fps", "Traceback: boom")
+    assert "Secret Person" not in text
+    for needle in ("Python:", "onnxruntime", "Settings:", "swap 28 fps", "Traceback: boom"):
+        assert needle in text
+    assert "Last error: -" in app.debug_info(cfg, "", "")
+    err = f'File "{Path.home()}\\x\\app.py", line 1'
+    assert str(Path.home()) not in app.debug_info(cfg, "", err)
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)
