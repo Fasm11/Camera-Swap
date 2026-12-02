@@ -102,7 +102,12 @@ class Engine:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, SIZES[0][0])
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, SIZES[0][1])
         cap.set(cv2.CAP_PROP_FPS, 30)
-        cam = pyvirtualcam.Camera(*SIZES[0], 30, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
+        try:
+            cam = pyvirtualcam.Camera(*SIZES[0], 30, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
+        except RuntimeError:
+            cap.release()
+            self.status("Virtual Camera failed. Open OBS, click Start Virtual Camera once, click Stop, close OBS, retry. See README.")
+            return
         last_good, last_good_t, ticks = None, 0.0, []
         try:
             while not self.stop.is_set():

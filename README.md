@@ -10,6 +10,10 @@ Personal use only: the insightface pretrained models are non-commercial. Only us
 3. Put `inswapper_128.onnx` (sent to you separately) into the `models` folder.
 4. Double-click `install.bat`. It sets everything up (a few GB, a few minutes). An NVIDIA GPU is strongly recommended; without one it runs on CPU at a few fps.
 
+### If it says "Virtual Camera failed"
+
+OBS's camera driver is not registered yet. Open OBS once, click **Start Virtual Camera**, then **Stop Virtual Camera**, and close OBS completely. Run the app again. OBS must stay closed while the app runs.
+
 ## Use
 
 1. Make a folder `faces\<name>\` and put 1 to 10 photos of one person in it (front, plus sides if you have them). Each photo needs exactly one clear face.
