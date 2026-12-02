@@ -179,8 +179,8 @@ def test_virtual_camera_is_optional(monkeypatch):
         raise RuntimeError("virtual camera output could not be started")
 
     monkeypatch.setattr(app.pyvirtualcam, "Camera", no_obs)
-    on = type("E", (), {"cfg": {"use_obs": True}})()
-    off = type("E", (), {"cfg": {"use_obs": False}})()
+    on = type("E", (), {"cfg": {"use_obs": True, "fps": 60}})()
+    off = type("E", (), {"cfg": {"use_obs": False, "fps": 60}})()
     assert app.Engine.try_open_cam(on, 0) is None  # OBS missing: no crash, window-only mode
     assert app.Engine.try_open_cam(off, 0) is None
 
@@ -203,7 +203,7 @@ def test_process_swaps_only_inside_a_crop_with_shifted_landmarks():
     face = SimpleNamespace(bbox=np.array([300, 200, 400, 320], np.float32),
                            kps=np.array([[320, 230], [380, 230], [350, 260], [325, 290], [375, 290]], np.float32))
     e = app.Engine.__new__(app.Engine)  # skip model loading
-    e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False)
+    e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False, smooth_mode=False)
     e.detector = SimpleNamespace(get=lambda f: [face])
     e.swapper, e.source, e.enhancer = FakeSwapper(), None, None
     e.raw_on, e.swap_on, e.prev_kps, e.last_bbox, e.since_full = False, True, None, None, 0
@@ -216,6 +216,120 @@ def test_process_swaps_only_inside_a_crop_with_shifted_landmarks():
     assert (out[:y1] == 50).all() and (out[:, :x1] == 50).all() and (out[:, x2:] == 50).all()
     assert (frame == 50).all()  # the camera frame itself is never edited
     assert remembered is out
+
+
+def test_paste_aligned_round_trips_the_aligned_face_back_into_place():
+    from insightface.utils import face_align
+
+    rng = np.random.default_rng(0)
+    base = cv2_smooth(rng.integers(0, 255, (300, 300, 3), dtype=np.uint8))
+    kps = np.array([[120, 120], [180, 120], [150, 150], [125, 185], [175, 185]], np.float32)
+    fake, _ = face_align.norm_crop2(base, kps, 128)  # pretend the model returned the unchanged aligned face
+    out = app.paste_aligned(base, fake, kps)
+    inner = (slice(115, 195), slice(115, 185))  # well inside the feathered edge
+    assert np.abs(out[inner].astype(int) - base[inner].astype(int)).mean() < 6
+    assert np.abs(out[:20].astype(int) - base[:20].astype(int)).max() == 0  # far outside the pasted square: untouched
+
+
+def cv2_smooth(img):
+    import cv2
+
+    return cv2.GaussianBlur(img, (0, 0), 6)
+
+
+def test_paste_aligned_follows_the_face_when_it_moves():
+    from insightface.utils import face_align
+
+    base = cv2_smooth(np.random.default_rng(1).integers(0, 255, (300, 300, 3), dtype=np.uint8))
+    kps = np.array([[120, 120], [180, 120], [150, 150], [125, 185], [175, 185]], np.float32)
+    fake, _ = face_align.norm_crop2(base, kps, 128)
+    white = np.full((128, 128, 3), 255, np.uint8)
+    black = np.zeros((300, 300, 3), np.uint8)
+    a = app.paste_aligned(black, white, kps)
+    b = app.paste_aligned(black, white, kps + [40, 0])  # the face moved 40 px right since the model ran
+    ca, cb = np.argwhere(a[:, :, 0] > 128).mean(0), np.argwhere(b[:, :, 0] > 128).mean(0)
+    assert abs((cb[1] - ca[1]) - 40) < 3 and abs(cb[0] - ca[0]) < 3  # pasted face moved with it
+
+
+def test_smooth_mode_never_shows_the_real_face_before_the_first_result_then_pastes():
+    from types import SimpleNamespace
+
+    UNSET = app.LatestWorker.UNSET
+
+    class FakeWorker:
+        def __init__(self, result=UNSET):
+            self.result, self.submitted = result, None
+
+        def submit(self, *job):
+            self.submitted = job
+
+    info = (np.array([[320, 230], [380, 230], [350, 260], [325, 290], [375, 290]], np.float32),
+            np.array([300, 200, 400, 320], np.float32))
+    e = app.Engine.__new__(app.Engine)
+    e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False, smooth_mode=True)
+    e.det_worker, e.swap_worker, e.source, e.enhancer = FakeWorker(), FakeWorker(), None, None
+    e.raw_on, e.swap_on = False, True
+    frame = np.full((720, 1280, 3), 50, np.uint8)
+    out, remembered = e.process(frame, None, 0)
+    assert (out == 0).all() and remembered is None  # nothing detected yet: black, never the live face
+    assert e.swap_worker.submitted is None
+    e.det_worker.result = info
+    out, remembered = e.process(frame, None, 0)
+    assert (out == 0).all() and remembered is None  # face known but the model has not answered: still black
+    assert e.swap_worker.submitted[0].shape[0] < 720  # the swap worker got a crop, not the whole frame
+    e.swap_worker.result = np.full((128, 128, 3), 200, np.uint8)
+    out, remembered = e.process(frame, None, 0)
+    assert out[260, 350, 0] > 150 and remembered is out  # face area now shows the model's result
+    assert (out[:100] == 50).all()  # rest of the picture is the live frame
+    e.det_worker.result = None  # face left the picture: normal lost-face behaviour (raw feed by default)
+    out, _ = e.process(frame, None, 0)
+    assert out is frame
+
+
+def test_find_face_picks_biggest_smooths_and_resets_when_lost():
+    from types import SimpleNamespace
+
+    small = SimpleNamespace(bbox=np.array([0, 0, 40, 40], np.float32), kps=np.zeros((5, 2), np.float32))
+    big = SimpleNamespace(bbox=np.array([100, 100, 300, 300], np.float32), kps=np.full((5, 2), 150, np.float32))
+    answers = [[small, big], [], [small]]
+    e = app.Engine.__new__(app.Engine)
+    e.cfg = dict(app.DEFAULTS, track_face=False)
+    e.detector = SimpleNamespace(get=lambda f: answers.pop(0))
+    e.last_bbox, e.since_full, e.prev_kps = None, 0, None
+    kps, bbox = e.find_face(np.zeros((400, 400, 3), np.uint8))
+    assert bbox[2] == 300 and np.allclose(kps, 150)  # the big face, not the small one
+    assert e.prev_kps is not None and e.last_bbox is not None
+    assert e.find_face(np.zeros((400, 400, 3), np.uint8)) is None  # no faces
+    assert e.prev_kps is None and e.last_bbox is None  # tracking state cleared
+
+
+def test_latest_worker_runs_newest_job_only_and_reports_errors():
+    import time
+
+    ran = []
+
+    def slow(v, extra):
+        ran.append(v)
+        time.sleep(0.05)
+        return v * 10
+
+    w = app.LatestWorker(slow)
+    assert w.result is app.LatestWorker.UNSET  # no answer yet
+    for v in (1, 2, 3, 4, 5):
+        w.submit(v, "x")
+    time.sleep(0.3)
+    w.stop()
+    assert ran[-1] == 5 and len(ran) < 5  # intermediate jobs were dropped, newest ran
+    assert w.result == 50
+
+    def boom():
+        raise ValueError("model exploded")
+
+    w2 = app.LatestWorker(boom)
+    w2.submit()
+    time.sleep(0.2)
+    assert "model exploded" in w2.error
+    w2.stop()
 
 
 class BrightSquareDetector:

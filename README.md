@@ -51,6 +51,8 @@ The **Settings** tab (saved in `settings.json`): resolution, auto-lower resoluti
 
 **Colour match** pulls the swapped face toward your live skin tone and lighting (default 0.7; 0 = off). **Stabilize face** smooths landmark jitter so the face stops shimmering; it follows fast head moves at once. Both are on by default and cost very little fps. If the face looks washed out, lower colour match.
 
+**1080p at 60 fps (Smooth mode, on by default):** the swap model needs about 45 ms per run on an RTX 2070, so on its own it cannot reach 60 fps. In Smooth mode the model runs in the background (about 20 times a second) and face detection runs in its own thread too. Every video frame is still the live camera frame, with the latest swapped face placed on it using fresh landmarks, so head movement stays at full frame rate. Mouth and expression changes update at the model's rate, so they can look a little behind the head. Settings: **Frame rate** (30 or 60) and **Smooth mode**; both Frame rate and Resolution apply on the next Start. Turn Smooth mode off to swap every frame (slower, but expressions are exact). The camera itself must offer 1080p60: if the status line shows less than 60 fps with low ms/frame, the camera or its USB port is the limit. Discord itself may cap what friends see (screen share and camera are usually 30 fps unless the sender has Nitro).
+
 Picture quality: pick 1920x1080 if your camera and PC keep up (the app lowers it by itself below 15 fps). The swap model works at 128 px, so the face is softer than the rest; **Face sharpening** adds back some crispness (raise it for more, 0 turns it off; too high looks crunchy).
 
 ## Tests

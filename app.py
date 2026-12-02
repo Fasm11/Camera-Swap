@@ -13,6 +13,7 @@ import tkinter as tk
 import traceback
 import urllib.request
 import zipfile
+from types import SimpleNamespace
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -24,6 +25,7 @@ import pyvirtualcam
 from insightface.app import FaceAnalysis
 from insightface.app.common import Face
 from insightface.model_zoo import get_model
+from insightface.utils import face_align
 from PIL import Image, ImageDraw, ImageTk
 
 ROOT = Path(__file__).parent
@@ -45,7 +47,9 @@ PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 DEFAULTS = {
     "camera": 0,
     "face": "",
-    "size": "1280x720",
+    "size": "1920x1080",
+    "fps": 60,  # camera and output frame rate (30 or 60); the camera must support it
+    "smooth_mode": True,  # swap model runs in the background; every frame still gets the face placed fresh (needed for 60 fps)
     "auto_downscale": True,
     "grace_seconds": 0.5,  # hold last swapped frame this long when the face is lost
     "lost_face": "raw",  # what to send after the grace hold: "raw" or "black"
@@ -184,6 +188,73 @@ def sharpen_region(img, bbox, amount):
     img[y1:y2, x1:x2] = cv2.addWeighted(roi, 1 + amount, cv2.GaussianBlur(roi, (0, 0), 2), -amount, 0)
 
 
+def _feather_mask(size=128, inset=8, sigma=4):
+    m = np.zeros((size, size), np.float32)
+    m[inset:-inset, inset:-inset] = 1
+    return cv2.GaussianBlur(m, (0, 0), sigma)
+
+
+MASK128 = _feather_mask()  # soft-edged square in the swap model's 128 px face space
+
+
+def paste_aligned(crop, fake, kps):
+    """Warp the model's 128 px face onto a copy of `crop` using the landmarks of THIS frame, with a soft edge.
+    This lets an older swap result follow the face as it moves, so the swap can run slower than the video.
+    Only the face's own footprint is warped and blended, not the whole crop."""
+    h, w = crop.shape[:2]
+    inv = cv2.invertAffineTransform(face_align.estimate_norm(kps, 128))
+    corners = cv2.transform(np.array([[[0, 0], [128, 0], [128, 128], [0, 128]]], np.float32), inv)[0]
+    x1, y1 = np.maximum(np.floor(corners.min(0)).astype(int), 0)
+    x2, y2 = min(int(np.ceil(corners[:, 0].max())), w), min(int(np.ceil(corners[:, 1].max())), h)
+    out = crop.copy()
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return out
+    inv[:, 2] -= (x1, y1)  # aim the warp at the footprint's own corner
+    size = (int(x2 - x1), int(y2 - y1))
+    warped = cv2.warpAffine(fake, inv, size, flags=cv2.INTER_LINEAR)
+    m = cv2.warpAffine(MASK128, inv, size, flags=cv2.INTER_LINEAR)
+    out[y1:y2, x1:x2] = cv2.blendLinear(np.ascontiguousarray(out[y1:y2, x1:x2]), warped, 1 - m, m)
+    return out
+
+
+class LatestWorker:
+    """Runs fn(*job) in a background thread on the newest submitted job only (older waiting jobs are dropped).
+    `result` is the latest return value, or LatestWorker.UNSET before the first one."""
+
+    UNSET = object()
+
+    def __init__(self, fn):
+        self.fn, self.result, self.error = fn, LatestWorker.UNSET, None
+        self.job, self.cv, self.stopped = None, threading.Condition(), False
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def submit(self, *job):
+        with self.cv:
+            self.job = job
+            self.cv.notify()
+
+    def _loop(self):
+        while True:
+            with self.cv:
+                while self.job is None and not self.stopped:
+                    self.cv.wait()
+                if self.stopped:
+                    return
+                job, self.job = self.job, None
+            try:
+                self.result = self.fn(*job)
+            except Exception:  # surfaced to the engine loop, which raises it into the window
+                self.error = traceback.format_exc()
+                return
+
+    def stop(self):
+        with self.cv:
+            self.stopped = True
+            self.cv.notify()
+        self.thread.join(timeout=2)
+
+
 def padded_box(bbox, w, h, pad=0.6):
     """Face box grown by `pad` of its size on every side (room for the swap's blend and the enhancer's wider crop), clipped to the frame."""
     bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -208,19 +279,27 @@ def color_match(swapped, orig, bbox, strength):
     x2, y2 = min(int(bbox[2]), w), min(int(bbox[3]), h)
     if strength <= 0 or x2 - x1 < 16 or y2 - y1 < 16:
         return
-    s, o = swapped[y1:y2, x1:x2], orig[y1:y2, x1:x2]
-    mask = (np.abs(s.astype(np.int16) - o).max(axis=2) > 8).astype(np.float32)
+    s, o = swapped[y1:y2, x1:x2], orig[y1:y2, x1:x2]  # s is a view: editing it edits `swapped`
+    # A colour shift is smooth, so work it out on a ~64 px copy and upscale only the shift.
+    k = max(1, min(s.shape[:2]) // 64)
+    ss, oo = (cv2.resize(s, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA),
+              cv2.resize(o, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA)) if k > 1 else (s, o)
+    mask = (np.abs(ss.astype(np.int16) - oo).max(axis=2) > 8).astype(np.float32)
     inside = mask > 0.5
-    if inside.sum() < 100:
+    if inside.sum() < max(20, 100 // (k * k)):
         return
-    mask = cv2.GaussianBlur(mask, (0, 0), 5)[:, :, None] * min(strength, 1.0)
-    s_lab = cv2.cvtColor(s, cv2.COLOR_BGR2LAB).astype(np.float32)
-    o_lab = cv2.cvtColor(o, cv2.COLOR_BGR2LAB).astype(np.float32)
-    mu_s, sd_s = s_lab[inside].mean(0), s_lab[inside].std(0) + 1e-3
-    mu_o, sd_o = o_lab[inside].mean(0), o_lab[inside].std(0) + 1e-3
+    mask = cv2.GaussianBlur(mask, (0, 0), max(1.0, 5 / k))[:, :, None] * min(strength, 1.0)
+    s_lab = cv2.cvtColor(ss, cv2.COLOR_BGR2LAB).astype(np.float32)
+    o_lab = cv2.cvtColor(oo, cv2.COLOR_BGR2LAB).astype(np.float32)
+    inside_u8 = inside.astype(np.uint8)
+    (mu_s, sd_s), (mu_o, sd_o) = ((a.ravel(), b.ravel() + 1e-3) for a, b in
+                                  (cv2.meanStdDev(s_lab, mask=inside_u8), cv2.meanStdDev(o_lab, mask=inside_u8)))
     fixed = (s_lab - mu_s) * np.clip(sd_o / sd_s, 0.7, 1.4) + mu_o
     fixed = cv2.cvtColor(np.clip(fixed, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
-    swapped[y1:y2, x1:x2] = (s * (1 - mask) + fixed * mask).astype(np.uint8)
+    delta = (fixed.astype(np.float32) - ss) * mask
+    if k > 1:
+        delta = cv2.resize(delta, (s.shape[1], s.shape[0]), interpolation=cv2.INTER_LINEAR)
+    s[:] = np.clip(s + delta, 0, 255).astype(np.uint8)
 
 
 def enhance_face(session, img, kps, strength):
@@ -365,7 +444,7 @@ class Engine:
         if not self.cfg["use_obs"]:
             return None
         try:
-            return pyvirtualcam.Camera(*parse_size(SIZES[size_i]), 30, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
+            return pyvirtualcam.Camera(*parse_size(SIZES[size_i]), self.cfg["fps"], fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
         except RuntimeError:
             return None
 
@@ -381,15 +460,23 @@ class Engine:
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # newest frame only, less lag
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-        cap.set(cv2.CAP_PROP_FPS, 30)
+        cap.set(cv2.CAP_PROP_FPS, self.cfg["fps"])
         cam = self.try_open_cam(size_i)  # optional: the output window works without it
-        last_good, last_good_t, ticks, ms = None, 0.0, [], 0.0
+        last_good, last_good_t, ticks, ms, last_status = None, 0.0, [], 0.0, 0.0
         reader = LatestFrame(cap)
+        # Background workers for smooth mode (idle otherwise, so the setting can change live): the swap model
+        # and the face detector each run at their own speed on the newest frame, off the video loop.
+        self.swap_worker = LatestWorker(lambda img, kps, source: self.swapper.get(
+            img, SimpleNamespace(kps=kps), source, paste_back=False)[0])
+        self.det_worker = LatestWorker(self.find_face)
         try:
             while not self.stop.is_set():
                 frame = reader.get()
                 if frame is None:
                     continue
+                for worker, what in ((self.swap_worker, "Swap model"), (self.det_worker, "Face detector")):
+                    if worker.error:
+                        raise RuntimeError(f"{what} failed:\n" + worker.error)
                 t0 = time.perf_counter()
                 if self.cfg["mirror"]:
                     frame = cv2.flip(frame, 1)
@@ -406,10 +493,12 @@ class Engine:
                 ms = 0.9 * ms + 0.1 * (time.perf_counter() - t0) * 1000 if ms else (time.perf_counter() - t0) * 1000
                 ticks = (ticks + [time.time()])[-30:]
                 fps = (len(ticks) - 1) / (ticks[-1] - ticks[0]) if len(ticks) > 1 else 30
-                mode = "RAW" if self.raw_on else "swap" if self.swap_on else "BLACK"
-                note = "  (enhancer on but models/GFPGANv1.4.onnx is missing)" if self.cfg["enhance"] and not self.enhancer else ""
-                note += "" if cam else "  [output window only]"
-                self.status(f"{mode}  {fps:.0f} fps  {ms:.0f} ms/frame  {w}x{h}{note}")
+                if time.time() - last_status > 0.25:  # updating a label 60 times a second only wastes time
+                    last_status = time.time()
+                    mode = "RAW" if self.raw_on else "swap" if self.swap_on else "BLACK"
+                    note = "  (enhancer on but models/GFPGANv1.4.onnx is missing)" if self.cfg["enhance"] and not self.enhancer else ""
+                    note += "" if cam else "  [output window only]"
+                    self.status(f"{mode}  {fps:.0f} fps  {ms:.0f} ms/frame  {w}x{h}{note}")
                 if self.cfg["auto_downscale"] and len(ticks) == 30 and fps < MIN_FPS and size_i + 1 < len(SIZES):
                     size_i += 1
                     if cam:
@@ -418,6 +507,8 @@ class Engine:
                     ticks = []
         finally:
             self.preview_frame = self.output_frame = None
+            self.swap_worker.stop()
+            self.det_worker.stop()
             reader.stop()
             cap.release()
             if cam:
@@ -437,28 +528,53 @@ class Engine:
         self.since_full = 0  # lost it, or time for a full look (another or bigger face may have appeared)
         return self.detector.get(frame)
 
+    def find_face(self, frame):
+        """(smoothed landmarks, face box) of the biggest face, or None. Keeps the tracking state; may run in a worker thread."""
+        faces = self.detect(frame)
+        if not faces:
+            self.prev_kps = self.last_bbox = None  # face lost: do not smooth toward, or search around, an old position
+            return None
+        biggest = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
+        bbox = np.asarray(biggest.bbox, np.float32)
+        kps = np.asarray(biggest.kps, np.float32)
+        self.last_bbox = bbox
+        if self.cfg["stabilize"]:
+            kps = self.prev_kps = smooth_kps(self.prev_kps, kps, bbox[2] - bbox[0])
+        return kps, bbox
+
     def process(self, frame, last_good, last_good_t):
         """Return (frame to send, swapped frame to remember or None)."""
         if self.raw_on:
             return frame, None
         if not self.swap_on:
             return np.zeros_like(frame), None
-        faces = self.detect(frame)
-        if faces:
-            biggest = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
-            self.last_bbox = np.asarray(biggest.bbox, np.float32)
-            if self.cfg["stabilize"]:
-                biggest.kps = self.prev_kps = smooth_kps(self.prev_kps, biggest.kps, biggest.bbox[2] - biggest.bbox[0])
+        smooth = self.cfg["smooth_mode"]
+        if smooth:
+            self.det_worker.submit(frame)  # detection runs in the background; use the newest answer it has
+            info = self.det_worker.result
+            if info is LatestWorker.UNSET:  # nothing detected yet: never show the live face meanwhile
+                return np.zeros_like(frame), None
+        else:
+            info = self.find_face(frame)
+        if info is not None:
+            kps, face_box = info
             # Work on a crop around the face: the swapper's paste-back warps and blends whole images,
             # so its cost scales with image size. On the crop it scales with face size.
-            x1, y1, x2, y2 = padded_box(biggest.bbox, frame.shape[1], frame.shape[0])
+            x1, y1, x2, y2 = padded_box(face_box, frame.shape[1], frame.shape[0])
             crop = frame[y1:y2, x1:x2]
-            local = Face(kps=np.asarray(biggest.kps, np.float32) - [x1, y1])
-            bbox = np.asarray(biggest.bbox, np.float32) - [x1, y1, x1, y1]
-            orig = crop.copy() if self.cfg["color_match"] > 0 else None
-            swapped = self.swapper.get(crop, local, self.source, paste_back=True)
-            if orig is not None:
-                color_match(swapped, orig, bbox, self.cfg["color_match"])
+            local = Face(kps=kps - [x1, y1])
+            bbox = face_box - [x1, y1, x1, y1]
+            if smooth:
+                # the model runs in the background at its own speed; every video frame still gets the face
+                # placed with fresh landmarks, so motion stays at full frame rate
+                self.swap_worker.submit(crop, local.kps, self.source)
+                if self.swap_worker.result is LatestWorker.UNSET:  # model has not answered yet: stay black
+                    return np.zeros_like(frame), None
+                swapped = paste_aligned(crop, self.swap_worker.result, local.kps)
+            else:
+                swapped = self.swapper.get(crop, local, self.source, paste_back=True)
+            if self.cfg["color_match"] > 0:
+                color_match(swapped, crop, bbox, self.cfg["color_match"])  # crop is a view of the untouched camera frame
             if self.cfg["enhance"] and self.enhancer:
                 enhance_face(self.enhancer, swapped, local.kps, self.cfg["enhance_strength"])
             else:
@@ -466,7 +582,6 @@ class Engine:
             out = frame.copy()  # the camera frame may be handed out twice, so never edit it in place
             out[y1:y2, x1:x2] = swapped
             return out, out
-        self.prev_kps = self.last_bbox = None  # face lost: do not smooth toward, or search around, an old position
         if last_good is not None and time.time() - last_good_t < self.cfg["grace_seconds"]:
             return last_good, None
         return (np.zeros_like(frame) if self.cfg["lost_face"] == "black" else frame), None
@@ -488,7 +603,7 @@ class App:
         self.engine = None
         self.last_status = self.last_error = ""
         self.recog, self.switching = None, False
-        self.out_win = self.out_label = None
+        self.out_win = self.out_label = self.out_photo = self.out_size = None
         self.last_out = self.last_prev = None
         self.hotkeys = []
         self.root = tk.Tk()
@@ -584,6 +699,8 @@ class App:
     def build_settings(self, f):
         self.vars = {
             "size": tk.StringVar(value=self.cfg["size"]),
+            "fps": tk.StringVar(value=str(self.cfg["fps"])),
+            "smooth_mode": tk.BooleanVar(value=self.cfg["smooth_mode"]),
             "auto_downscale": tk.BooleanVar(value=self.cfg["auto_downscale"]),
             "grace_seconds": tk.DoubleVar(value=self.cfg["grace_seconds"]),
             "lost_face": tk.StringVar(value=self.cfg["lost_face"]),
@@ -609,6 +726,8 @@ class App:
         v = self.vars
         rows = [
             ("Resolution (next Start)", ttk.Combobox(f, textvariable=v["size"], values=SIZES, state="readonly")),
+            ("Frame rate (next Start)", ttk.Combobox(f, textvariable=v["fps"], values=["30", "60"], state="readonly")),
+            ("Smooth mode (needed for 60 fps)", ttk.Checkbutton(f, variable=v["smooth_mode"])),
             ("Auto-lower resolution if slow", ttk.Checkbutton(f, variable=v["auto_downscale"])),
             ("Hold last frame when face lost (s)", ttk.Spinbox(f, textvariable=v["grace_seconds"], from_=0, to=5, increment=0.1, width=6)),
             ("When face stays lost", ttk.Combobox(f, textvariable=v["lost_face"], values=["raw", "black"], state="readonly")),
@@ -646,7 +765,7 @@ class App:
     def sync_vars(self):
         for k, var in self.vars.items():
             if k in self.cfg:
-                var.set(str(self.cfg[k]) if k == "det_size" else self.cfg[k])
+                var.set(str(self.cfg[k]) if k in ("det_size", "fps") else self.cfg[k])
 
     def save_preset(self):
         name = self.face.get()
@@ -677,6 +796,8 @@ class App:
         try:
             new = {
                 "size": v["size"].get(),
+                "fps": int(v["fps"].get()),
+                "smooth_mode": v["smooth_mode"].get(),
                 "auto_downscale": v["auto_downscale"].get(),
                 "grace_seconds": max(0.0, float(v["grace_seconds"].get())),
                 "lost_face": v["lost_face"].get(),
@@ -814,7 +935,7 @@ class App:
     def close_output(self):
         if self.out_win:
             self.out_win.destroy()
-        self.out_win = self.out_label = None
+        self.out_win = self.out_label = self.out_photo = self.out_size = None
 
     def tick_output(self, frame):
         w, h = self.out_label.winfo_width(), self.out_label.winfo_height()
@@ -822,9 +943,13 @@ class App:
         if w < 20 or h < 20:
             return
         scale = min(w / fw, h / fh)
-        small = cv2.resize(frame, (max(1, int(fw * scale)), max(1, int(fh * scale))))
-        self.out_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
-        self.out_label.config(image=self.out_photo)
+        size = (max(1, int(fw * scale)), max(1, int(fh * scale)))
+        img = Image.fromarray(cv2.cvtColor(cv2.resize(frame, size, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB))
+        if self.out_photo is not None and self.out_size == size:
+            self.out_photo.paste(img)  # same size: update in place, no new image object every frame
+        else:
+            self.out_photo, self.out_size = ImageTk.PhotoImage(img), size
+            self.out_label.config(image=self.out_photo)
 
     # --- Preview
     def tick_preview(self):
@@ -841,7 +966,7 @@ class App:
             self.preview.config(image=self.photo, text="", width=0)
         elif frame is None and self.preview.cget("image"):
             self.preview.config(image="", text="Preview appears here", width=self.PREVIEW_W // 8)
-        self.root.after(33 if self.out_win else 66, self.tick_preview)  # the shared window should look smooth
+        self.root.after(16 if self.out_win and self.cfg["fps"] >= 60 else 33 if self.out_win else 66, self.tick_preview)  # the shared window should look smooth
 
     # --- Start / stop
     def set_status(self, text):
