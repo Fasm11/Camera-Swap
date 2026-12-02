@@ -20,7 +20,7 @@ import pyvirtualcam
 from insightface.app import FaceAnalysis
 from insightface.app.common import Face
 from insightface.model_zoo import get_model
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 ROOT = Path(__file__).parent
 FACES_DIR = ROOT / "faces"
@@ -34,6 +34,7 @@ FFHQ_512 = np.array([[0.37691676, 0.46864664], [0.62285697, 0.46912813], [0.5012
                      [0.39308822, 0.72541100], [0.61150205, 0.72490465]], np.float32) * 512
 MAX_PHOTOS = 10
 MIN_FPS = 15
+FULL_CHECK_EVERY = 30  # frames of tracking between full-frame detections
 SIZES = ["1920x1080", "1280x720", "960x540", "640x360"]  # best to worst; auto-downscale walks down this list
 PHOTO_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 DEFAULTS = {
@@ -45,6 +46,10 @@ DEFAULTS = {
     "lost_face": "raw",  # what to send after the grace hold: "raw" or "black"
     "det_size": 320,  # bigger finds small/turned faces better, but is slower
     "sharpen": 0.5,  # unsharp strength on the swapped face (the swap model is 128px, so it is soft); 0 = off
+    "track_face": True,  # detect only near the last face (sharper landmarks, faster); full-frame check now and then
+    "presets": {},  # {face name: {look settings}}, applied when that face is picked
+    "close_to_tray": True,  # the window's X hides it to the tray icon instead of quitting
+    "start_minimized": False,  # launch hidden in the tray
     "output_window": True,  # clean video-only window: share it in Discord with Share Your Screen (no driver needed)
     "use_obs": True,  # also feed OBS Virtual Camera when OBS is installed; silently skipped if not
     "auto_start": True,  # connect to the camera on launch with the last face (only if consent was already given)
@@ -81,6 +86,30 @@ def load_settings(path=SETTINGS_PATH):
 
 def save_settings(cfg, path=SETTINGS_PATH):
     Path(path).write_text(json.dumps(cfg, indent=2))
+
+
+PRESET_KEYS = ("sharpen", "color_match", "stabilize", "enhance", "enhance_strength")  # the "look" settings, per face
+
+
+def preset_from(cfg):
+    return {k: cfg[k] for k in PRESET_KEYS}
+
+
+def apply_preset(cfg, preset):
+    """Copy known, correctly typed preset values into cfg; ignore anything else. Returns True if any applied."""
+    ok = {k: v for k, v in preset.items() if k in PRESET_KEYS and type(v) is type(DEFAULTS[k])}
+    cfg.update(ok)
+    return bool(ok)
+
+
+def make_tray_icon():
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((4, 4, 60, 60), fill=(60, 120, 220, 255))
+    d.ellipse((20, 22, 28, 30), fill="white")
+    d.ellipse((36, 22, 44, 30), fill="white")
+    d.arc((20, 28, 44, 48), 20, 160, fill="white", width=3)
+    return img
 
 
 def camera_list():
@@ -296,6 +325,7 @@ class Engine:
         self.cfg = cfg  # shared with the UI: grace, lost_face, preview apply live
         self.swap_on, self.raw_on = True, False
         self.preview_frame, self.output_frame, self.prev_kps = None, None, None
+        self.last_bbox, self.since_full = None, 0
         self.stop = threading.Event()
         # detection only: the swapper needs just the landmarks
         self.detector = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"], providers=PROVIDERS)
@@ -367,15 +397,30 @@ class Engine:
             if cam:
                 cam.close()
 
+    def detect(self, frame):
+        """Faces in frame coordinates. Near the last face first: the detector sees the face bigger, so landmarks are more exact."""
+        if self.cfg["track_face"] and self.last_bbox is not None and self.since_full < FULL_CHECK_EVERY:
+            x1, y1, x2, y2 = padded_box(self.last_bbox, frame.shape[1], frame.shape[0], pad=1.0)
+            faces = self.detector.get(frame[y1:y2, x1:x2])
+            if faces:
+                for f in faces:
+                    f.bbox = f.bbox + [x1, y1, x1, y1]
+                    f.kps = f.kps + [x1, y1]
+                self.since_full += 1
+                return faces
+        self.since_full = 0  # lost it, or time for a full look (another or bigger face may have appeared)
+        return self.detector.get(frame)
+
     def process(self, frame, last_good, last_good_t):
         """Return (frame to send, swapped frame to remember or None)."""
         if self.raw_on:
             return frame, None
         if not self.swap_on:
             return np.zeros_like(frame), None
-        faces = self.detector.get(frame)
+        faces = self.detect(frame)
         if faces:
             biggest = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
+            self.last_bbox = np.asarray(biggest.bbox, np.float32)
             if self.cfg["stabilize"]:
                 biggest.kps = self.prev_kps = smooth_kps(self.prev_kps, biggest.kps, biggest.bbox[2] - biggest.bbox[0])
             # Work on a crop around the face: the swapper's paste-back warps and blends whole images,
@@ -395,7 +440,7 @@ class Engine:
             out = frame.copy()  # the camera frame may be handed out twice, so never edit it in place
             out[y1:y2, x1:x2] = swapped
             return out, out
-        self.prev_kps = None  # face lost: do not smooth toward an old position
+        self.prev_kps = self.last_bbox = None  # face lost: do not smooth toward, or search around, an old position
         if last_good is not None and time.time() - last_good_t < self.cfg["grace_seconds"]:
             return last_good, None
         return (np.zeros_like(frame) if self.cfg["lost_face"] == "black" else frame), None
@@ -431,18 +476,53 @@ class App:
         self.build_main(main)
         self.build_settings(sets)
         self.bind_hotkeys()
-        self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        self.tray = None
+        self.setup_tray()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if self.tray and self.cfg["start_minimized"]:
+            self.root.withdraw()
         self.tick_preview()
         if self.cfg["check_updates"]:
             threading.Thread(target=self.check_update, daemon=True).start()
         if self.cfg["auto_start"]:
             self.root.after(800, self.auto_start)
 
+    # --- Tray
+    def setup_tray(self):
+        try:
+            import pystray
+        except ImportError:  # no tray: the window just behaves normally
+            return
+
+        def later(fn):  # tray callbacks run on the tray's thread; hand the work to Tk's
+            return lambda icon, item: self.root.after(0, fn)
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Show window", later(self.show_window), default=True),
+            pystray.MenuItem("Swap on/off", later(lambda: self.engine and self.engine.toggle_swap())),
+            pystray.MenuItem("Raw Feed on/off", later(lambda: self.engine and self.engine.toggle_raw())),
+            pystray.MenuItem("Next face", later(self.cycle_face)),
+            pystray.MenuItem("Quit", later(self.quit)),
+        )
+        self.tray = pystray.Icon("face-swap-filter", make_tray_icon(), "Face Swap Filter", menu)
+        self.tray.run_detached()
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+
+    def on_close(self):
+        if self.tray and self.cfg["close_to_tray"]:
+            self.root.withdraw()  # keeps running; use the tray icon to bring it back or quit
+        else:
+            self.quit()
+
     def auto_start(self):
         """Connect right away with the last face, but never pop a consent question on launch."""
         name = self.cfg["face"]
         if name in self.face_names() and has_consent(FACES_DIR / name) and not self.engine:
             self.face.set(name)
+            self.apply_face_preset(name)
             self.toggle()
 
     # --- Main tab
@@ -454,6 +534,7 @@ class App:
         self.face = ttk.Combobox(f, values=self.face_names(), state="readonly")
         if self.cfg["face"] in self.face["values"]:
             self.face.set(self.cfg["face"])
+        self.face.bind("<<ComboboxSelected>>", lambda e: self.apply_face_preset(self.face.get()))
         row = ttk.Frame(f)
         ttk.Button(row, text="Refresh faces", command=self.refresh_faces).pack(side="left", expand=True, fill="x")
         ttk.Button(row, text="Open faces folder", command=lambda: os.startfile(FACES_DIR)).pack(side="left", expand=True, fill="x")
@@ -483,6 +564,9 @@ class App:
             "sharpen": tk.DoubleVar(value=self.cfg["sharpen"]),
             "color_match": tk.DoubleVar(value=self.cfg["color_match"]),
             "stabilize": tk.BooleanVar(value=self.cfg["stabilize"]),
+            "track_face": tk.BooleanVar(value=self.cfg["track_face"]),
+            "close_to_tray": tk.BooleanVar(value=self.cfg["close_to_tray"]),
+            "start_minimized": tk.BooleanVar(value=self.cfg["start_minimized"]),
             "output_window": tk.BooleanVar(value=self.cfg["output_window"]),
             "use_obs": tk.BooleanVar(value=self.cfg["use_obs"]),
             "auto_start": tk.BooleanVar(value=self.cfg["auto_start"]),
@@ -505,7 +589,10 @@ class App:
             ("Face sharpening (0 = off)", ttk.Spinbox(f, textvariable=v["sharpen"], from_=0, to=2, increment=0.1, width=6)),
             ("Colour match to live face (0 = off)", ttk.Spinbox(f, textvariable=v["color_match"], from_=0, to=1, increment=0.1, width=6)),
             ("Stabilize face (less shimmer)", ttk.Checkbutton(f, variable=v["stabilize"])),
+            ("Track the face (sharper, faster)", ttk.Checkbutton(f, variable=v["track_face"])),
             ("Start on launch (last face)", ttk.Checkbutton(f, variable=v["auto_start"])),
+            ("Start hidden in the tray", ttk.Checkbutton(f, variable=v["start_minimized"])),
+            ("Close button hides to tray", ttk.Checkbutton(f, variable=v["close_to_tray"])),
             ("Output window (share it in Discord)", ttk.Checkbutton(f, variable=v["output_window"])),
             ("Also feed OBS Virtual Camera if installed", ttk.Checkbutton(f, variable=v["use_obs"])),
             ("Mirror output (flip left-right)", ttk.Checkbutton(f, variable=v["mirror"])),
@@ -522,6 +609,41 @@ class App:
             wdg.grid(row=i, column=1, sticky="e", padx=(12, 0))
         ttk.Label(f, text='"raw" shows your real face when the face stays lost. "black" hides it.', wraplength=330).grid(row=len(rows), column=0, columnspan=2, pady=6)
         ttk.Button(f, text="Save settings", command=self.apply_settings).grid(row=len(rows) + 1, column=0, columnspan=2, sticky="ew")
+        pre = ttk.Frame(f)
+        pre.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Button(pre, text="Save look as preset for this face", command=self.save_preset).pack(side="left", expand=True, fill="x")
+        ttk.Button(pre, text="Remove preset", command=self.clear_preset).pack(side="left", expand=True, fill="x")
+        ttk.Label(f, text="A preset (sharpening, colour match, stabilize, enhancer) loads by itself when that face is picked.", wraplength=330).grid(row=len(rows) + 3, column=0, columnspan=2, pady=3)
+
+    # --- Presets (the "look" settings, remembered per face)
+    def sync_vars(self):
+        for k, var in self.vars.items():
+            if k in self.cfg:
+                var.set(str(self.cfg[k]) if k == "det_size" else self.cfg[k])
+
+    def save_preset(self):
+        name = self.face.get()
+        if not name:
+            self.msg.set("Pick a face first.")
+            return
+        if not self.apply_settings():  # make sure the values on screen are the ones saved
+            return
+        self.cfg["presets"][name] = preset_from(self.cfg)
+        self.persist()
+        self.msg.set(f"Preset saved for '{name}'.")
+
+    def clear_preset(self):
+        name = self.face.get()
+        if self.cfg["presets"].pop(name, None) is not None:
+            self.persist()
+            self.msg.set(f"Preset removed for '{name}'.")
+        else:
+            self.msg.set(f"'{name}' has no preset.")
+
+    def apply_face_preset(self, name):
+        if name in self.cfg["presets"] and apply_preset(self.cfg, self.cfg["presets"][name]):
+            self.sync_vars()
+            self.msg.set(f"Preset loaded for '{name}'.")
 
     def apply_settings(self):
         v = self.vars
@@ -535,6 +657,9 @@ class App:
                 "sharpen": max(0.0, float(v["sharpen"].get())),
                 "color_match": min(1.0, max(0.0, float(v["color_match"].get()))),
                 "stabilize": v["stabilize"].get(),
+                "track_face": v["track_face"].get(),
+                "close_to_tray": v["close_to_tray"].get(),
+                "start_minimized": v["start_minimized"].get(),
                 "output_window": v["output_window"].get(),
                 "use_obs": v["use_obs"].get(),
                 "auto_start": v["auto_start"].get(),
@@ -551,11 +676,12 @@ class App:
                 keyboard.parse_hotkey(new[k])  # raises ValueError on a bad key name
         except (ValueError, tk.TclError) as e:
             messagebox.showerror("Settings", f"Invalid value: {e}")
-            return
+            return False
         self.cfg.update(new)  # same dict the running Engine reads
         self.bind_hotkeys()
         self.persist()
         self.msg.set("Settings saved. Resolution and detection size apply on next Start.")
+        return True
 
     def persist(self):
         self.cfg["camera"] = self.cams[self.cam.current()][0]
@@ -600,6 +726,7 @@ class App:
             if self.engine:
                 self.engine.source = source
                 self.root.after(0, self.face.set, nxt)
+                self.root.after(0, self.apply_face_preset, nxt)
                 self.set_status(f"Face: {nxt}")
         except Exception as e:  # never let a hotkey thread die silently
             self.last_error = traceback.format_exc()
@@ -717,6 +844,8 @@ class App:
         self.root.after(0, lambda: self.btn.config(text="Start", state="normal"))
 
     def quit(self):
+        if self.tray:
+            self.tray.stop()
         if self.engine:
             self.engine.stop.set()
         self.persist()

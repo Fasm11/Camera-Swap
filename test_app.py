@@ -206,7 +206,7 @@ def test_process_swaps_only_inside_a_crop_with_shifted_landmarks():
     e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False)
     e.detector = SimpleNamespace(get=lambda f: [face])
     e.swapper, e.source, e.enhancer = FakeSwapper(), None, None
-    e.raw_on, e.swap_on, e.prev_kps = False, True, None
+    e.raw_on, e.swap_on, e.prev_kps, e.last_bbox, e.since_full = False, True, None, None, 0
     frame = np.full((720, 1280, 3), 50, np.uint8)
     out, remembered = e.process(frame, None, 0)
     x1, y1, x2, y2 = app.padded_box(face.bbox, 1280, 720)
@@ -216,6 +216,78 @@ def test_process_swaps_only_inside_a_crop_with_shifted_landmarks():
     assert (out[:y1] == 50).all() and (out[:, :x1] == 50).all() and (out[:, x2:] == 50).all()
     assert (frame == 50).all()  # the camera frame itself is never edited
     assert remembered is out
+
+
+class BrightSquareDetector:
+    """Finds the bright square in whatever image it is given, like a detector would find a face; records image sizes."""
+
+    def __init__(self):
+        self.shapes = []
+
+    def get(self, img):
+        self.shapes.append(img.shape[:2])
+        ys, xs = np.where(img[:, :, 0] > 200)
+        if len(xs) == 0:
+            return []
+        from types import SimpleNamespace
+        x1, x2, y1, y2 = xs.min(), xs.max(), ys.min(), ys.max()
+        return [SimpleNamespace(bbox=np.array([x1, y1, x2, y2], np.float32),
+                                kps=np.array([[x1, y1], [x2, y1], [x1, y2]], np.float32))]
+
+
+def _tracking_engine(track=True):
+    e = app.Engine.__new__(app.Engine)
+    e.cfg = dict(app.DEFAULTS, track_face=track)
+    e.detector, e.last_bbox, e.since_full = BrightSquareDetector(), None, 0
+    return e
+
+
+def test_tracking_searches_near_last_face_and_returns_frame_coordinates():
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    frame[300:400, 600:700] = 255  # the "face"
+    e = _tracking_engine()
+    first = e.detect(frame)[0]
+    assert e.detector.shapes[0] == (720, 1280)  # nothing known yet: full frame
+    e.last_bbox = first.bbox
+    second = e.detect(frame)[0]
+    h, w = e.detector.shapes[1]
+    assert h < 400 and w < 400  # a crop around the last face
+    assert np.allclose(second.bbox, first.bbox)  # still reported in full-frame coordinates
+    assert np.allclose(second.kps, first.kps)
+
+
+def test_tracking_falls_back_to_full_frame_when_face_moved_out_and_rechecks_periodically():
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    frame[300:400, 600:700] = 255
+    e = _tracking_engine()
+    e.last_bbox = np.array([100, 100, 200, 200], np.float32)  # face is no longer there
+    assert len(e.detect(frame)) == 1
+    assert e.detector.shapes[-1] == (720, 1280) and e.since_full == 0  # crop empty, then full frame found it
+    e.last_bbox = np.array([600, 300, 700, 400], np.float32)
+    e.since_full = app.FULL_CHECK_EVERY  # time for a full look
+    e.detect(frame)
+    assert e.detector.shapes[-1] == (720, 1280)
+    off = _tracking_engine(track=False)
+    off.last_bbox = np.array([600, 300, 700, 400], np.float32)
+    off.detect(frame)
+    assert off.detector.shapes[-1] == (720, 1280)  # tracking off: always full frame
+
+
+def test_preset_roundtrip_ignores_bad_keys_and_types():
+    cfg = dict(app.DEFAULTS, sharpen=1.2, color_match=0.2, stabilize=False)
+    preset = app.preset_from(cfg)
+    assert set(preset) == set(app.PRESET_KEYS)
+    other = dict(app.DEFAULTS)
+    assert app.apply_preset(other, preset)
+    assert other["sharpen"] == 1.2 and other["color_match"] == 0.2 and other["stabilize"] is False
+    safe = dict(app.DEFAULTS)
+    assert not app.apply_preset(safe, {"sharpen": "lots", "hotkey_swap": "f1", "nope": 1})  # wrong type, not a look key, unknown
+    assert safe == app.DEFAULTS
+
+
+def test_tray_icon_is_a_drawn_image():
+    img = app.make_tray_icon()
+    assert img.size == (64, 64) and img.getbbox() is not None
 
 
 def test_consent_resets_when_photos_change():

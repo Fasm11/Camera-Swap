@@ -5,3 +5,4 @@ keyboard
 pillow
 insightface
 pygrabber
+pystray

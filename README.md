@@ -31,6 +31,12 @@ The **Settings** tab (saved in `settings.json`): resolution, auto-lower resoluti
 
 **Face enhancer (optional):** much sharper face, but it uses a lot of GPU and lowers fps. Put `GFPGANv1.4.onnx` into `models` (find it yourself, like `inswapper_128.onnx`; it is not bundled), restart the app, then tick **Face enhancer** in Settings. Use **Enhancer strength** to blend it in (0.6-0.9 looks natural). While it is on, plain sharpening is skipped. If it is ticked but the file is missing, the status line says so.
 
+**Track the face** (on by default): after it finds your face, the app searches near that spot, so the detector sees your face bigger. Landmarks are more exact, side turns hold better, and it is a little faster. It does a full-frame look every 30 frames, so a new or bigger face is still noticed.
+
+**Presets:** set sharpening, colour match, stabilize and the enhancer the way you like for one face, then click **Save look as preset for this face** in Settings. Picking that face later (or F11) loads its look by itself. **Remove preset** undoes it.
+
+**Tray icon:** the app puts an icon in the system tray (right-click: Show window, Swap on/off, Raw Feed, Next face, Quit). The window's X hides it to the tray so the swap keeps running during a call; turn that off with **Close button hides to tray**. **Start hidden in the tray** launches it without a window (with Start on launch it connects by itself).
+
 **Colour match** pulls the swapped face toward your live skin tone and lighting (default 0.7; 0 = off). **Stabilize face** smooths landmark jitter so the face stops shimmering; it follows fast head moves at once. Both are on by default and cost very little fps. If the face looks washed out, lower colour match.
 
 Picture quality: pick 1920x1080 if your camera and PC keep up (the app lowers it by itself below 15 fps). The swap model works at 128 px, so the face is softer than the rest; **Face sharpening** adds back some crispness (raise it for more, 0 turns it off; too high looks crunchy).
