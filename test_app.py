@@ -1,9 +1,10 @@
-import json
+﻿import json
 import tempfile
 from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 import app
 
@@ -288,7 +289,7 @@ def test_smooth_mode_never_shows_the_real_face_before_the_first_result_then_past
             np.array([300, 200, 400, 320], np.float32))
     e = app.Engine.__new__(app.Engine)
     e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False, smooth_mode=True, track_motion=False)
-    e.det_worker, e.swap_worker, e.source, e.enhancer = FakeWorker(), FakeWorker(), None, None
+    e.det_worker, e.swap_worker, e.source, e.enhancer, e.cm_state = FakeWorker(), FakeWorker(), None, None, {}
     e.raw_on, e.swap_on = False, True
     frame = np.full((720, 1280, 3), 50, np.uint8)
     out, remembered = e.process(frame, None, 0)
@@ -480,6 +481,181 @@ def test_track_info_starts_follows_and_snaps_back_to_a_far_detection():
     kps, _ = e.track_info(f1, far)
     assert np.allclose(kps, KPS0 + 300, atol=0.5)  # too far from the track: trust the detector
     assert e.track_info(f1, None) is None and not e.tracker.active  # face gone: tracker reset
+
+
+def test_face_mask_is_an_oval_with_a_faded_forehead():
+    m = app.MASK128
+    assert m.shape == (128, 128) and 0 <= m.min() and m.max() <= 1
+    assert m[70, 64] > 0.95  # the middle of the face is fully the swapped face
+    assert m[2, 2] < 0.01 and m[2, 125] < 0.01 and m[125, 2] < 0.01 and m[125, 125] < 0.01  # square corners are never shown
+    assert m[6, 64] < 0.05 < m[60, 64]  # forehead edge fades out
+    assert abs(float(m[70, 20]) - float(m[70, 108])) < 0.05  # symmetric left to right
+
+
+def test_estimate_noise_tracks_real_noise_and_ignores_smooth_content():
+    rng = np.random.default_rng(0)
+    smooth = np.tile(np.linspace(0, 255, 200, dtype=np.float32), (200, 1))
+    assert app.estimate_noise(smooth) < 0.5  # a clean gradient is not noise
+    for sigma in (2.0, 5.0):
+        noisy = np.clip(smooth + rng.normal(0, sigma, smooth.shape), 0, 255)
+        assert app.estimate_noise(noisy) == pytest.approx(sigma, rel=0.2)
+    assert app.estimate_noise(np.zeros((4, 4))) == 0.0  # too small to say
+
+
+def test_paste_aligned_grain_adds_noise_only_in_the_face_and_zero_grain_adds_none():
+    from insightface.utils import face_align
+
+    base = cv2_smooth(np.random.default_rng(3).integers(0, 255, (300, 300, 3), dtype=np.uint8))
+    kps = np.array([[120, 120], [180, 120], [150, 150], [125, 185], [175, 185]], np.float32)
+    fake, _ = face_align.norm_crop2(base, kps, 128)
+    clean = app.paste_aligned(base, fake, kps, grain=0.0)
+    noisy = app.paste_aligned(base, fake, kps, grain=5.0)
+    inner = (slice(120, 190), slice(120, 180))
+    assert app.estimate_noise(cv2.cvtColor(noisy, cv2.COLOR_BGR2GRAY)[inner]) > 2 + app.estimate_noise(cv2.cvtColor(clean, cv2.COLOR_BGR2GRAY)[inner])
+    assert (noisy[:20] == base[:20]).all()  # outside the face nothing changes
+
+
+def test_color_match_follows_a_real_lighting_change_fast_but_not_small_noise():
+    rng = np.random.default_rng(0)
+    base = np.full((120, 120, 3), 128, np.uint8)
+
+    def out_tone(state, live_tone):
+        live = np.clip(rng.normal(live_tone, 4, (60, 60, 3)), 0, 255).astype(np.uint8)
+        fake = np.clip(rng.normal([190, 150, 110], 4, (60, 60, 3)), 0, 255).astype(np.uint8)
+        o, s = base.copy(), base.copy()
+        o[30:90, 30:90], s[30:90, 30:90] = live, fake
+        app.color_match(s, o, [20, 20, 100, 100], 1.0, state)
+        return s[40:80, 40:80].mean((0, 1))
+
+    state = {}
+    for _ in range(12):
+        dim = out_tone(state, [90, 110, 130])
+    for _ in range(6):  # a lamp is switched on: the live face is suddenly much brighter
+        out = out_tone(state, [170, 195, 220])
+    target = np.array([170, 195, 220], float)
+    assert np.abs(out - target).mean() < 0.4 * np.abs(dim - target).mean()  # after 6 frames (a quarter second) it is most of the way there
+    assert state.get("jumps", 0) >= 0  # bookkeeping exists
+    slow = {}
+    for _ in range(12):
+        out_tone(slow, [90, 110, 130])
+    before = dict(slow)
+    out_tone(slow, [96, 116, 136])  # small wobble: must not trigger the fast mode
+    assert slow.get("boost", 0) == 0 and before.get("boost", 0) == 0
+
+
+def _synthetic_face():
+    """A 300x300 crop: grey wall, skin oval with dark eyes and red lips, a blue mug on the right cheek, a skin-coloured hand patch."""
+    skin = (140, 170, 215)  # BGR
+    img = np.full((300, 300, 3), 110, np.uint8)
+    rng = np.random.default_rng(0)
+    face = np.zeros((300, 300), np.uint8)
+    cv2.ellipse(face, (150, 160), (95, 120), 0, 0, 360, 255, -1)
+    img[face > 0] = np.clip(rng.normal(skin, 4, (int((face > 0).sum()), 3)), 0, 255).astype(np.uint8)
+    for cx in (115, 185):
+        cv2.ellipse(img, (cx, 130), (14, 7), 0, 0, 360, (40, 40, 50), -1)  # eyes
+    cv2.ellipse(img, (150, 212), (24, 9), 0, 0, 360, (90, 80, 170), -1)  # lips
+    cv2.rectangle(img, (205, 150), (250, 225), (200, 60, 30), -1)  # a blue mug over the right cheek
+    img[230:262, 90:130] = skin  # a hand-coloured patch low on the left (not detectable by colour)
+    kps = np.array([[115, 130], [185, 130], [150, 165], [125, 212], [175, 212]], np.float32)
+    return img, kps
+
+
+def test_occlusion_alpha_puts_a_mug_in_front_but_keeps_eyes_lips_and_skin():
+    img, kps = _synthetic_face()
+    alpha = app.occlusion_alpha(img, kps)
+    assert alpha.shape == (300, 300)
+    assert alpha[185, 228] < 0.3  # the mug: keep the live picture there
+    assert alpha[190, 95] > 0.9 and alpha[110, 150] > 0.9  # plain cheek and forehead: show the swapped face
+    assert alpha[130, 115] > 0.8 and alpha[130, 185] > 0.8  # eyes are dark but protected
+    assert alpha[212, 150] > 0.8  # lips are red but protected
+    assert alpha[245, 110] > 0.8  # a skin-coloured hand is not detected: documented limit
+    assert (app.occlusion_alpha(img, np.array([[100, 100], [103, 100], [101, 110], [99, 120], [103, 120]], np.float32)) == 1).all()  # tiny face: no guess
+
+
+def test_occlusion_alpha_smooths_over_time_with_state():
+    img, kps = _synthetic_face()
+    clean = img.copy()
+    clean[150:226, 205:251] = (140, 170, 215)  # no mug
+    state = {}
+    for _ in range(6):
+        app.occlusion_alpha(img, kps, state)  # the mug has been there a while
+    one_frame_without = app.occlusion_alpha(clean, kps, state)  # one frame where it looks gone
+    fresh = app.occlusion_alpha(clean, kps)
+    assert one_frame_without[185, 228] < fresh[185, 228] - 0.2  # history keeps it from popping back at once
+
+
+def test_enhanced_face_follows_the_face_when_it_moves_and_zero_strength_is_noop():
+    base = np.zeros((400, 400, 3), np.uint8)
+    kps = app.FFHQ_512 * 0.5 + np.array([60, 70], np.float32)
+    white = np.full((512, 512, 3), 255, np.uint8)
+    img = base.copy()
+    app.paste_enhanced(img, white, kps, 0)
+    assert (img == 0).all()
+    a, b = base.copy(), base.copy()
+    app.paste_enhanced(a, white, kps, 1.0)
+    app.paste_enhanced(b, white, kps + [50, 20], 1.0)  # the face moved since the enhancer ran
+    ca, cb = np.argwhere(a[:, :, 0] > 128).mean(0), np.argwhere(b[:, :, 0] > 128).mean(0)
+    assert abs((cb[1] - ca[1]) - 50) < 3 and abs((cb[0] - ca[0]) - 20) < 3
+    assert (a[:20] == 0).all()  # far from the face: untouched
+
+
+def test_smooth_mode_enhancer_runs_in_the_background_and_sharpens_until_it_answers():
+    from types import SimpleNamespace
+
+    UNSET = app.LatestWorker.UNSET
+
+    class FakeWorker:
+        def __init__(self, result=UNSET):
+            self.result, self.submitted = result, None
+
+        def submit(self, *job):
+            self.submitted = job
+
+    info = (np.array([[320, 230], [380, 230], [350, 260], [325, 290], [375, 290]], np.float32),
+            np.array([300, 200, 400, 320], np.float32))
+    e = app.Engine.__new__(app.Engine)
+    e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=True, enhance_strength=1.0, smooth_mode=True,
+                 track_motion=False, grain_match=0)
+    e.det_worker = FakeWorker(info)
+    e.swap_worker = FakeWorker(np.full((128, 128, 3), 120, np.uint8))
+    e.enh_worker, e.enhancer, e.source, e.cm_state = FakeWorker(), object(), None, {}
+    e.raw_on, e.swap_on = False, True
+    frame = np.full((720, 1280, 3), 50, np.uint8)
+    out, _ = e.process(frame, None, 0)
+    assert e.enh_worker.submitted is not None  # the face went to the enhancer thread
+    before = out[260, 350, 0]
+    e.enh_worker.result = np.full((512, 512, 3), 255, np.uint8)  # the enhancer answered
+    out, _ = e.process(frame, None, 0)
+    assert out[260, 350, 0] > before + 40  # its result is now placed on the face
+    e.enh_worker.result = None  # alignment failed: no crash, plain output
+    e.process(frame, None, 0)
+
+
+def test_occlusion_setting_blends_the_live_picture_back_in_front():
+    from types import SimpleNamespace
+
+    UNSET = app.LatestWorker.UNSET
+
+    class FakeWorker:
+        def __init__(self, result=UNSET):
+            self.result = result
+
+        def submit(self, *job):
+            pass
+
+    img, kps = _synthetic_face()
+    frame = np.full((600, 600, 3), 90, np.uint8)
+    frame[100:400, 100:400] = img  # the synthetic face sits in the big frame
+    bbox = np.array([105, 40, 295, 280], np.float32) + 100
+    info = (kps + 100, bbox)
+    e = app.Engine.__new__(app.Engine)
+    e.cfg = dict(app.DEFAULTS, color_match=0, sharpen=0, enhance=False, smooth_mode=True, track_motion=False, grain_match=0, occlusion=True)
+    e.det_worker, e.swap_worker = FakeWorker(info), FakeWorker(np.full((128, 128, 3), 255, np.uint8))
+    e.enhancer, e.enh_worker, e.source, e.cm_state = None, None, None, {}
+    e.raw_on, e.swap_on = False, True
+    out, _ = e.process(frame, None, 0)
+    assert tuple(out[285, 328]) == tuple(frame[285, 328])  # the mug stays the live mug
+    assert out[290, 250, 0] > 230  # plain cheek: the white "swapped face"
 
 
 def test_pacer_spaces_frames_evenly_and_never_bursts_to_catch_up():

@@ -1,4 +1,4 @@
-"""Face Swap Filter: live camera -> Target Face swap -> Virtual Camera (for Discord).
+﻿"""Face Swap Filter: live camera -> Target Face swap -> Virtual Camera (for Discord).
 
 Personal use only (insightface pretrained models are non-commercial).
 """
@@ -15,7 +15,7 @@ import urllib.request
 import zipfile
 from types import SimpleNamespace
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import cv2
 import keyboard
@@ -27,6 +27,8 @@ from insightface.app.common import Face
 from insightface.model_zoo import get_model
 from insightface.utils import face_align
 from PIL import Image, ImageDraw, ImageTk
+
+import extras
 
 ROOT = Path(__file__).parent
 FACES_DIR = ROOT / "faces"
@@ -66,6 +68,12 @@ DEFAULTS = {
     "mirror": False,  # flip the output left-right
     "check_updates": True,  # ask GitHub for the latest VERSION on start (the only network call the app makes itself)
     "hotkey_next_face": "f11",
+    "grain_match": 0.7,  # 0..1: add the live camera's noise to the pasted face so it does not look smoother than you; 0 = off
+    "occlusion": False,  # experimental: keep mugs, phones, mics, glasses and hair in front of the swapped face
+    "theme": "dark",  # "dark" or "light"
+    "large_text": False,
+    "setup_done": False,  # the first-run check has been shown
+    "camera_caps": {},  # {camera index: {"1920x1080": fps the camera really delivers}} from the camera probe
     "color_match": 0.7,  # 0..1: pull the swapped face's colours toward your live skin tone; 0 = off
     "track_motion": True,  # smooth mode: follow the face every frame with optical flow, detections only correct drift
     "stabilize": True,  # smooth landmark jitter so the face does not shimmer
@@ -76,6 +84,67 @@ DEFAULTS = {
     "hotkey_raw": "f10",
     "preview": True,
 }
+
+def _row(page, key, label, kind, **opts):
+    return {"page": page, "key": key, "label": label, "kind": kind, "opts": opts}
+
+
+def _num(lo, hi, step):
+    return {"lo": lo, "hi": hi, "step": step}
+
+
+# One table drives the Settings screen: which page, label, and how each value is shown and checked.
+SETTING_ROWS = [
+    _row("Picture", "size", "Resolution (next Start)", "choice", values=SIZES),
+    _row("Picture", "sharpen", "Face sharpening (0 = off)", "float", **_num(0, 2, 0.1)),
+    _row("Picture", "color_match", "Colour match to live face (0 = off)", "float", **_num(0, 1, 0.1)),
+    _row("Picture", "grain_match", "Camera grain on the face (0 = off)", "float", **_num(0, 1, 0.1)),
+    _row("Picture", "enhance", "Face enhancer (slow, needs model)", "bool"),
+    _row("Picture", "enhance_strength", "Enhancer strength (0-1)", "float", **_num(0, 1, 0.1)),
+    _row("Picture", "occlusion", "Mugs, phones, hair stay in front (experimental)", "bool"),
+    _row("Picture", "mirror", "Mirror output (flip left-right)", "bool"),
+    _row("Stability", "fps", "Frame rate (next Start)", "choice", values=[24, 30, 60], cast=int),
+    _row("Stability", "smooth_mode", "Smooth mode (swap runs behind)", "bool"),
+    _row("Stability", "track_face", "Track the face (sharper, faster)", "bool"),
+    _row("Stability", "track_motion", "Follow face every frame (flow)", "bool"),
+    _row("Stability", "stabilize", "Stabilize face (less shimmer)", "bool"),
+    _row("Stability", "stability", "Stability 0-1 (higher = steadier)", "float", **_num(0, 1, 0.1)),
+    _row("Stability", "detect_samples", "Landmark samples (steadier, 1-3)", "choice", values=[1, 2, 3], cast=int),
+    _row("Stability", "det_size", "Detection size (next Start)", "choice", values=[320, 480, 640], cast=int),
+    _row("Stability", "auto_downscale", "Auto-lower resolution if slow", "bool"),
+    _row("Stability", "grace_seconds", "Hold last frame when face lost (s)", "float", **_num(0, 5, 0.1)),
+    _row("Stability", "lost_face", "When face stays lost", "choice", values=["raw", "black"]),
+    _row("App", "auto_start", "Start on launch (last face)", "bool"),
+    _row("App", "start_minimized", "Start hidden in the tray", "bool"),
+    _row("App", "close_to_tray", "Close button hides to tray", "bool"),
+    _row("App", "output_window", "Output window (share it in Discord)", "bool"),
+    _row("App", "use_obs", "Also feed OBS Virtual Camera if installed", "bool"),
+    _row("App", "preview", "Show preview (costs some fps)", "bool"),
+    _row("App", "check_updates", "Check GitHub for updates on start", "bool"),
+    _row("App", "theme", "Theme", "choice", values=["dark", "light"]),
+    _row("App", "large_text", "Larger text", "bool"),
+    _row("App", "hotkey_swap", "Hotkey: swap on/off", "hotkey"),
+    _row("App", "hotkey_raw", "Hotkey: Raw Feed", "hotkey"),
+    _row("App", "hotkey_next_face", "Hotkey: next face", "hotkey"),
+]
+
+
+def parse_setting(spec, raw):
+    """The checked, correctly typed value for one setting from what the screen holds. Raises ValueError if it is not valid."""
+    kind, o = spec["kind"], spec["opts"]
+    if kind == "bool":
+        return bool(raw)
+    if kind == "float":
+        return min(o["hi"], max(o["lo"], float(raw)))
+    if kind == "choice":
+        value = o.get("cast", str)(raw)
+        if str(value) not in [str(v) for v in o["values"]]:
+            raise ValueError(f"{spec['label']}: {raw!r} is not one of {o['values']}")
+        return value
+    value = str(raw).strip().lower()  # hotkey
+    keyboard.parse_hotkey(value)  # raises ValueError on a bad key name
+    return value
+
 
 STABLE_24 = {  # settings for the steadiest picture: even 24 fps, background swap, averaged landmarks, strong smoothing
     "fps": 24, "smooth_mode": True, "track_motion": True, "detect_samples": 3, "det_size": 480, "stabilize": True, "stability": 0.8,
@@ -105,7 +174,7 @@ def save_settings(cfg, path=SETTINGS_PATH):
     Path(path).write_text(json.dumps(cfg, indent=2))
 
 
-PRESET_KEYS = ("sharpen", "color_match", "stabilize", "enhance", "enhance_strength")  # the "look" settings, per face
+PRESET_KEYS = ("sharpen", "color_match", "grain_match", "stabilize", "enhance", "enhance_strength")  # the "look" settings, per face
 
 
 def preset_from(cfg):
@@ -127,6 +196,84 @@ def make_tray_icon():
     d.ellipse((36, 22, 44, 30), fill="white")
     d.arc((20, 28, 44, 48), 20, 160, fill="white", width=3)
     return img
+
+
+def has_obs():
+    return any((Path(os.environ.get(var, "")) / "obs-studio").exists() for var in ("ProgramFiles", "ProgramFiles(x86)"))
+
+
+def measure_pipeline(cfg, status=lambda text: None):
+    """Time the real models and the per-frame work on this PC, for auto-tune (about 20 s).
+    Swap and detection are timed together because they share the GPU: that is how they run for real."""
+    status("Auto-tune: loading models...")
+    detector = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"], providers=PROVIDERS)
+    detector.prepare(ctx_id=0, det_size=(cfg["det_size"], cfg["det_size"]))
+    swapper = get_model(str(SWAPPER_PATH), providers=PROVIDERS)
+    source = Face(embedding=np.random.default_rng(0).normal(size=512).astype(np.float32))
+    rng = np.random.default_rng(1)
+    base = cv2.cvtColor(cv2.GaussianBlur(rng.integers(0, 255, (1080, 1920), dtype=np.uint8), (0, 0), 2.5), cv2.COLOR_GRAY2BGR)
+
+    def median_ms(fn, n):
+        for _ in range(2):
+            fn()
+        times = []
+        for _ in range(n):
+            t = time.perf_counter()
+            fn()
+            times.append((time.perf_counter() - t) * 1000)
+        return float(np.median(times))
+
+    def face_geometry(w, h):  # a face about 45% of the picture height, like a webcam picture
+        ew = h * 0.45 / 5.4
+        cx, cy = w / 2, h / 2
+        kps = np.array([[-ew, -0.7 * ew], [ew, -0.7 * ew], [0, 0.2 * ew], [-0.8 * ew, 1.3 * ew], [0.8 * ew, 1.3 * ew]], np.float32) + [cx, cy]
+        return kps, np.array([cx - 2.1 * ew, cy - 2.7 * ew, cx + 2.1 * ew, cy + 2.7 * ew], np.float32)
+
+    frame_ms = {}
+    fake = np.clip(rng.normal(128, 40, (128, 128, 3)), 0, 255).astype(np.uint8)
+    for size in SIZES:
+        status(f"Auto-tune: timing {size}...")
+        w, h = parse_size(size)
+        frame = cv2.resize(base, (w, h), interpolation=cv2.INTER_AREA)
+        kps, box = face_geometry(w, h)
+        x1, y1, x2, y2 = padded_box(box, w, h)
+        crop, lk, lb = frame[y1:y2, x1:x2], kps - [x1, y1], box - [x1, y1, x1, y1]
+        tracker, state = FaceTracker(), {}
+        tracker.start(frame, kps, box)
+
+        def work():  # what the video loop does every frame in smooth mode (without the optional enhancer and occlusion)
+            swapped = paste_aligned(crop, fake, lk, 2.0)
+            color_match(swapped, crop, lb, 0.7, state)
+            sharpen_region(swapped, lb, 0.5)
+            estimate_noise(cv2.cvtColor(crop[int(lb[1]):int(lb[3]), int(lb[0]):int(lb[2])], cv2.COLOR_BGR2GRAY))  # face box only, as in the real loop
+            tracker.update(frame)
+            out = frame.copy()
+            out[y1:y2, x1:x2] = swapped
+
+        frame_ms[size] = median_ms(work, 15)
+    status("Auto-tune: timing the models...")
+    w, h = parse_size("1280x720")
+    frame = cv2.resize(base, (w, h), interpolation=cv2.INTER_AREA)
+    kps, box = face_geometry(w, h)
+    x1, y1, x2, y2 = padded_box(box, w, h)
+    crop, lk = frame[y1:y2, x1:x2], kps - [x1, y1]
+    face = SimpleNamespace(kps=lk)
+    swap_ms = median_ms(lambda: swapper.get(crop, face, source, paste_back=False), 10)
+    near = frame[y1:y2, x1:x2]
+    stop = threading.Event()
+
+    def swap_flat_out():
+        while not stop.is_set():
+            swapper.get(crop, face, source, paste_back=False)
+
+    thread = threading.Thread(target=swap_flat_out, daemon=True)
+    thread.start()
+    try:
+        detect_ms = median_ms(lambda: detector.get(near), 10)
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+    return {"swap_ms": swap_ms, "detect_ms": detect_ms, "frame_ms": frame_ms}
 
 
 def camera_list():
@@ -196,19 +343,35 @@ def sharpen_region(img, bbox, amount):
     img[y1:y2, x1:x2] = cv2.addWeighted(roi, 1 + amount, cv2.GaussianBlur(roi, (0, 0), 2), -amount, 0)
 
 
-def _feather_mask(size=128, inset=8, sigma=4):
-    m = np.zeros((size, size), np.float32)
-    m[inset:-inset, inset:-inset] = 1
-    return cv2.GaussianBlur(m, (0, 0), sigma)
+def _face_mask(size=128):
+    """Blend weight in the swap model's 128 px face space (eyes near y=52, mouth near y=92, centred on x=64).
+    An oval instead of a square, so the smeared corners (hair, background) are never shown, and the forehead fades out
+    because the hairline is different on everyone."""
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    edge = np.sqrt(((xx - 64) / 50) ** 2 + ((yy - 70) / 56) ** 2)  # 1.0 on the oval's rim
+    oval = np.clip((1.0 - edge) / 0.3, 0, 1)  # solid inside, soft over the outer 30%
+    forehead = np.clip((yy - 8) / 30, 0, 1)
+    return cv2.GaussianBlur(oval * forehead, (0, 0), 3)
 
 
-MASK128 = _feather_mask()  # soft-edged square in the swap model's 128 px face space
+MASK128 = _face_mask()
 
 
-def paste_aligned(crop, fake, kps):
+def estimate_noise(gray):
+    """Camera noise level (grey values) of an image region, by Immerkaer's method: the response of a filter that
+    cancels smooth picture content, so texture barely counts."""
+    if gray.shape[0] < 8 or gray.shape[1] < 8:
+        return 0.0
+    kernel = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
+    resp = cv2.filter2D(gray.astype(np.float32), -1, kernel)[1:-1, 1:-1]
+    return float(np.sqrt(np.pi / 2) * np.abs(resp).mean() / 6)
+
+
+def paste_aligned(crop, fake, kps, grain=0.0):
     """Warp the model's 128 px face onto a copy of `crop` using the landmarks of THIS frame, with a soft edge.
     This lets an older swap result follow the face as it moves, so the swap can run slower than the video.
-    Only the face's own footprint is warped and blended, not the whole crop."""
+    Only the face's own footprint is warped and blended, not the whole crop.
+    `grain` (grey values) is camera-like noise added to the pasted face: the model's face is smooth, the camera's is not."""
     h, w = crop.shape[:2]
     inv = cv2.invertAffineTransform(face_align.estimate_norm(kps, 128))
     corners = cv2.transform(np.array([[[0, 0], [128, 0], [128, 128], [0, 128]]], np.float32), inv)[0]
@@ -220,6 +383,10 @@ def paste_aligned(crop, fake, kps):
     inv[:, 2] -= (x1, y1)  # aim the warp at the footprint's own corner
     size = (int(x2 - x1), int(y2 - y1))
     warped = cv2.warpAffine(fake, inv, size, flags=cv2.INTER_LINEAR)
+    if grain > 0.3:
+        noise = np.zeros(warped.shape[:2], np.int16)
+        cv2.randn(noise, 0, grain)
+        warped = np.clip(warped.astype(np.int16) + noise[:, :, None], 0, 255).astype(np.uint8)
     m = cv2.warpAffine(MASK128, inv, size, flags=cv2.INTER_LINEAR)
     out[y1:y2, x1:x2] = cv2.blendLinear(np.ascontiguousarray(out[y1:y2, x1:x2]), warped, 1 - m, m)
     return out
@@ -410,7 +577,17 @@ def color_match(swapped, orig, bbox, strength, state=None):
     if state is not None:  # average the stats over time: recomputed from scratch each frame they make brightness pump
         cur = np.stack([mu_s, sd_s, mu_o, sd_o])
         if "stats" in state:
-            cur = 0.15 * cur + 0.85 * state["stats"]
+            # ...but a real lighting change (lamp on, a cloud passes) must be followed fast: when the live brightness
+            # jumps, follow quickly for the next few frames, then go back to slow averaging
+            # (two frames in a row, so one odd frame does not count as a lighting change)
+            jump = abs(cur[2][0] - state["stats"][2][0]) > 10
+            state["jumps"] = state.get("jumps", 0) + 1 if jump else 0
+            if state["jumps"] >= 2:
+                state["boost"] = 6
+            boost = state.get("boost", 0)
+            state["boost"] = max(boost - 1, 0)
+            alpha = 0.55 if boost > 0 or state["boost"] > 0 else 0.15
+            cur = alpha * cur + (1 - alpha) * state["stats"]
         state["stats"] = cur
         mu_s, sd_s, mu_o, sd_o = cur
     fixed = (s_lab - mu_s) * np.clip(sd_o / sd_s, 0.7, 1.4) + mu_o
@@ -421,23 +598,96 @@ def color_match(swapped, orig, bbox, strength, state=None):
     s[:] = np.clip(s + delta, 0, 255).astype(np.uint8)
 
 
-def enhance_face(session, img, kps, strength):
-    """Run GFPGAN on the aligned face and blend it back into img (in place, soft edges)."""
+def _enh_mask():
+    m = np.zeros((512, 512), np.float32)
+    m[48:-48, 48:-48] = 1
+    return cv2.GaussianBlur(m, (0, 0), 20)
+
+
+ENH_MASK = _enh_mask()
+
+
+def enhance_aligned(session, img, kps):
+    """GFPGAN on the face aligned to the FFHQ template: the 512x512 BGR result, or None if the landmarks cannot be aligned.
+    This is the slow part, so in smooth mode it runs in a background thread."""
+    m = cv2.estimateAffinePartial2D(np.asarray(kps, np.float32), FFHQ_512, method=cv2.LMEDS)[0]
+    if m is None:
+        return None
+    crop = cv2.warpAffine(img, m, (512, 512), flags=cv2.INTER_LINEAR)
+    blob = ((crop[:, :, ::-1].astype(np.float32) / 255 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+    out = session.run(None, {session.get_inputs()[0].name: blob})[0][0]
+    return ((np.clip(out.transpose(1, 2, 0), -1, 1) * 0.5 + 0.5)[:, :, ::-1] * 255).astype(np.uint8)
+
+
+def paste_enhanced(img, enhanced, kps, strength):
+    """Place an enhanced aligned face onto img (in place, soft edges) using the CURRENT landmarks, so a result from a
+    few frames ago still follows the face. Only the face's footprint is touched."""
     m = cv2.estimateAffinePartial2D(np.asarray(kps, np.float32), FFHQ_512, method=cv2.LMEDS)[0]
     if m is None or strength <= 0:
         return
     h, w = img.shape[:2]
-    crop = cv2.warpAffine(img, m, (512, 512), flags=cv2.INTER_LINEAR)
-    blob = ((crop[:, :, ::-1].astype(np.float32) / 255 - 0.5) / 0.5).transpose(2, 0, 1)[None]
-    out = session.run(None, {session.get_inputs()[0].name: blob})[0][0]
-    out = (np.clip(out.transpose(1, 2, 0), -1, 1) * 0.5 + 0.5)[:, :, ::-1] * 255  # back to BGR 0..255
-    mask = np.zeros((512, 512), np.float32)
-    mask[48:-48, 48:-48] = 1
-    mask = cv2.GaussianBlur(mask, (0, 0), 20)
     inv = cv2.invertAffineTransform(m)
-    out = cv2.warpAffine(out.astype(np.float32), inv, (w, h))
-    alpha = cv2.warpAffine(mask, inv, (w, h))[:, :, None] * min(strength, 1.0)
-    img[:] = (img * (1 - alpha) + out * alpha).astype(np.uint8)
+    corners = cv2.transform(np.array([[[0, 0], [512, 0], [512, 512], [0, 512]]], np.float32), inv)[0]
+    x1, y1 = np.maximum(np.floor(corners.min(0)).astype(int), 0)
+    x2, y2 = min(int(np.ceil(corners[:, 0].max())), w), min(int(np.ceil(corners[:, 1].max())), h)
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return
+    inv[:, 2] -= (x1, y1)
+    size = (int(x2 - x1), int(y2 - y1))
+    warped = cv2.warpAffine(enhanced, inv, size, flags=cv2.INTER_LINEAR)
+    alpha = cv2.warpAffine(ENH_MASK, inv, size, flags=cv2.INTER_LINEAR) * min(strength, 1.0)
+    img[y1:y2, x1:x2] = cv2.blendLinear(np.ascontiguousarray(img[y1:y2, x1:x2]), warped, 1 - alpha, alpha)
+
+
+def enhance_face(session, img, kps, strength):
+    """Run GFPGAN on the aligned face and blend it back into img right away (in place). Used when smooth mode is off."""
+    enhanced = enhance_aligned(session, img, kps)
+    if enhanced is not None:
+        paste_enhanced(img, enhanced, kps, strength)
+
+
+def occlusion_alpha(crop, kps, state=None):
+    """Where something is in front of the face: 1 = show the swapped face, 0 = keep the live picture there.
+    Learns this face's skin colour from cheeks, forehead and nose bridge, and treats pixels that are far from it
+    (a mug, a phone, glasses frames, hair) as in front. Eyes, brows, lips and nostrils differ from skin on their own, so
+    they are never flagged (which also means something covering exactly them is not handled). Limits: a hand is
+    skin-coloured and is NOT detected; shadows and stubble can be flagged, which shows a patch of the real face, so this
+    is off by default. Works on a ~96 px copy."""
+    h, w = crop.shape[:2]
+    keep = np.ones((h, w), np.float32)
+    k = max(1, min(h, w) // 96)
+    small = cv2.resize(crop, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA) if k > 1 else crop
+    sh, sw = small.shape[:2]
+    e0, e1, nose, m0, m1 = np.asarray(kps, np.float32) / k
+    d = float(np.linalg.norm(e1 - e0))
+    if d < 8:
+        return keep
+    ycc = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb).astype(np.float32)
+    yy, xx = np.mgrid[0:sh, 0:sw]
+    sample = np.zeros((sh, sw), bool)
+    for c in ((e0 + m0) / 2 + [-0.12 * d, 0], (e1 + m1) / 2 + [0.12 * d, 0], (e0 + e1) / 2 + [0, -0.55 * d], nose + [0, -0.25 * d]):
+        sample |= (xx - c[0]) ** 2 + (yy - c[1]) ** 2 <= (0.17 * d) ** 2
+    px = ycc[sample]
+    if len(px) < 20:
+        return keep
+    mean, cov = px.mean(0), np.cov(px.T) + np.eye(3) * 4.0  # the extra term: a flat patch must not make everything an outlier
+    diff = ycc - mean
+    dist2 = np.einsum("...i,ij,...j->...", diff, np.linalg.inv(cov), diff)
+    protect = np.zeros((sh, sw), np.float32)
+    for c in (e0, e1):
+        cv2.ellipse(protect, (int(c[0]), int(c[1])), (int(0.42 * d) + 1, int(0.30 * d) + 1), 0, 0, 360, 1.0, -1)
+    mouth = (m0 + m1) / 2
+    cv2.ellipse(protect, (int(mouth[0]), int(mouth[1])), (int(0.62 * d) + 1, int(0.32 * d) + 1), 0, 0, 360, 1.0, -1)
+    cv2.circle(protect, (int(nose[0]), int(nose[1] + 0.1 * d)), int(0.2 * d) + 1, 1.0, -1)
+    occ = ((dist2 > 20.0) & (protect < 0.5)).astype(np.float32)  # eyes, lips and nostrils are never flagged
+    occ = cv2.GaussianBlur(cv2.morphologyEx(occ, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)), (0, 0), 1.5)  # speckle is not an object
+    if state is not None:  # steady, no flicker: average with the previous result (resized if the crop size changed)
+        prev = state.get("occ")
+        if prev is not None:
+            occ = 0.5 * occ + 0.5 * cv2.resize(prev, (sw, sh))
+        state["occ"] = occ
+    alpha = 1 - np.clip(occ * 1.5, 0, 1)
+    return cv2.resize(alpha, (w, h), interpolation=cv2.INTER_LINEAR) if k > 1 else alpha
 
 
 def debug_info(cfg, status, error):
@@ -575,6 +825,7 @@ class Engine:
         self.swap_on, self.raw_on = True, False
         self.preview_frame, self.output_frame, self.kps_filter = None, None, KpsFilter()
         self.cm_state = {}  # colour-match stats averaged over time
+        self.mode_note = ""  # set when the camera cannot do the wanted size/fps
         self.tracker, self.last_info = FaceTracker(), None  # per-frame optical-flow tracking between detections
         self.last_bbox, self.since_full = None, 0
         self.stop = threading.Event()
@@ -585,12 +836,12 @@ class Engine:
         self.enhancer = (onnxruntime.InferenceSession(str(ENHANCER_PATH), providers=PROVIDERS)
                          if ENHANCER_PATH.exists() else None)
 
-    def try_open_cam(self, size_i):
+    def try_open_cam(self, size_i, fps=None):
         """OBS Virtual Camera if wanted and installed, else None (no error: the output window still works)."""
         if not self.cfg["use_obs"]:
             return None
         try:
-            return pyvirtualcam.Camera(*parse_size(SIZES[size_i]), self.cfg["fps"], fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
+            return pyvirtualcam.Camera(*parse_size(SIZES[size_i]), fps or self.cfg["fps"], fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
         except RuntimeError:
             return None
 
@@ -599,15 +850,19 @@ class Engine:
         if not cap.isOpened():
             self.status(f"Cannot open camera {self.cam_index}")
             return
-        size_i = SIZES.index(self.cfg["size"]) if self.cfg["size"] in SIZES else 0
+        want = self.cfg["size"] if self.cfg["size"] in SIZES else SIZES[0]
+        caps = (self.cfg["camera_caps"] or {}).get(str(self.cam_index))  # from "Probe camera"; absent = never probed
+        use_size, fps = extras.best_mode(caps, want, self.cfg["fps"]) if caps else (want, self.cfg["fps"])
+        self.mode_note = "" if (use_size, fps) == (want, self.cfg["fps"]) else f"  (camera cannot do {want} at {self.cfg['fps']} fps)"
+        size_i = SIZES.index(use_size)
         w, h = parse_size(SIZES[size_i])
         # MJPG: DirectShow's default (YUY2) caps most webcams at low fps above 720p
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # newest frame only, less lag
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-        cap.set(cv2.CAP_PROP_FPS, 60 if self.cfg["fps"] > 30 else 30)  # cameras rarely offer 24; we pace the output ourselves
-        cam = self.try_open_cam(size_i)  # optional: the output window works without it
+        cap.set(cv2.CAP_PROP_FPS, 60 if fps > 30 else 30)  # cameras rarely offer 24; we pace the output ourselves
+        cam = self.try_open_cam(size_i, fps)  # optional: the output window works without it
         last_good, last_good_t, ticks, ms, last_status = None, 0.0, [], 0.0, 0.0
         reader = LatestFrame(cap)
         # Background workers for smooth mode (idle otherwise, so the setting can change live): the swap model
@@ -615,15 +870,17 @@ class Engine:
         self.swap_worker = LatestWorker(lambda img, kps, source: self.swapper.get(
             img, SimpleNamespace(kps=kps), source, paste_back=False)[0])
         self.det_worker = LatestWorker(self.find_face)
-        pacer = Pacer(self.cfg["fps"])
+        self.enh_worker = (LatestWorker(lambda img, kps: enhance_aligned(self.enhancer, img, kps))
+                           if self.enhancer else None)  # only when the GFPGAN file is present
+        pacer = Pacer(fps)
         try:
             while not self.stop.is_set():
                 pacer.wait()  # even frame spacing: the newest camera frame is taken at each slot
                 frame = reader.get()
                 if frame is None:
                     continue
-                for worker, what in ((self.swap_worker, "Swap model"), (self.det_worker, "Face detector")):
-                    if worker.error:
+                for worker, what in ((self.swap_worker, "Swap model"), (self.det_worker, "Face detector"), (self.enh_worker, "Face enhancer")):
+                    if worker and worker.error:
                         raise RuntimeError(f"{what} failed:\n" + worker.error)
                 t0 = time.perf_counter()
                 if self.cfg["mirror"]:
@@ -640,24 +897,26 @@ class Engine:
                 self.preview_frame = out if self.cfg["preview"] else None
                 ms = 0.9 * ms + 0.1 * (time.perf_counter() - t0) * 1000 if ms else (time.perf_counter() - t0) * 1000
                 ticks = (ticks + [time.time()])[-30:]
-                fps = (len(ticks) - 1) / (ticks[-1] - ticks[0]) if len(ticks) > 1 else 30
+                measured = (len(ticks) - 1) / (ticks[-1] - ticks[0]) if len(ticks) > 1 else float(fps)
                 if time.time() - last_status > 0.25:  # updating a label 60 times a second only wastes time
                     last_status = time.time()
                     mode = "RAW" if self.raw_on else "swap" if self.swap_on else "BLACK"
                     note = "  (enhancer on but models/GFPGANv1.4.onnx is missing)" if self.cfg["enhance"] and not self.enhancer else ""
                     note += "" if cam else "  [output window only]"
-                    budget = 1000 / self.cfg["fps"]
-                    self.status(f"{mode}  {fps:.0f} fps  {ms:.0f} of {budget:.0f} ms/frame  {pacer.late} late  {w}x{h}{note}")
-                if self.cfg["auto_downscale"] and len(ticks) == 30 and fps < MIN_FPS and size_i + 1 < len(SIZES):
+                    budget = 1000 / fps
+                    self.status(f"{mode}  {measured:.0f} fps  {ms:.0f} of {budget:.0f} ms/frame  {pacer.late} late  {w}x{h}{note}{self.mode_note}")
+                if self.cfg["auto_downscale"] and len(ticks) == 30 and measured < MIN_FPS and size_i + 1 < len(SIZES):
                     size_i += 1
                     if cam:
                         cam.close()
-                    cam = self.try_open_cam(size_i)
+                    cam = self.try_open_cam(size_i, fps)
                     ticks = []
         finally:
             self.preview_frame = self.output_frame = None
             self.swap_worker.stop()
             self.det_worker.stop()
+            if self.enh_worker:
+                self.enh_worker.stop()
             reader.stop()
             cap.release()
             if cam:
@@ -741,6 +1000,19 @@ class Engine:
         self.last_info = info
         return self.tracker.output()
 
+    def grain_for(self, crop, bbox):
+        """Noise level to add to the pasted face: the live face's own camera noise, averaged over time, times the setting."""
+        amount = self.cfg["grain_match"]
+        if amount <= 0:
+            return 0.0
+        h, w = crop.shape[:2]
+        x1, y1, x2, y2 = max(int(bbox[0]), 0), max(int(bbox[1]), 0), min(int(bbox[2]), w), min(int(bbox[3]), h)
+        sigma = estimate_noise(cv2.cvtColor(crop[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)) if x2 > x1 and y2 > y1 else 0.0
+        prev = self.cm_state.get("sigma")
+        sigma = sigma if prev is None else 0.1 * sigma + 0.9 * prev  # steady: noise level should not flicker
+        self.cm_state["sigma"] = sigma
+        return min(sigma, 6.0) * amount
+
     def process(self, frame, last_good, last_good_t):
         """Return (frame to send, swapped frame to remember or None)."""
         if self.raw_on:
@@ -771,15 +1043,28 @@ class Engine:
                 self.swap_worker.submit(crop, local.kps, self.source)
                 if self.swap_worker.result is LatestWorker.UNSET:  # model has not answered yet: stay black
                     return np.zeros_like(frame), None
-                swapped = paste_aligned(crop, self.swap_worker.result, local.kps)
+                swapped = paste_aligned(crop, self.swap_worker.result, local.kps, self.grain_for(crop, bbox))
             else:
                 swapped = self.swapper.get(crop, local, self.source, paste_back=True)
             if self.cfg["color_match"] > 0:
                 color_match(swapped, crop, bbox, self.cfg["color_match"], self.cm_state)  # crop is a view of the untouched camera frame
             if self.cfg["enhance"] and self.enhancer:
-                enhance_face(self.enhancer, swapped, local.kps, self.cfg["enhance_strength"])
+                if smooth:
+                    # GFPGAN is slow: it runs behind on the newest face, and its aligned result is re-placed with this
+                    # frame's landmarks. Until the first result arrives, plain sharpening fills in.
+                    self.enh_worker.submit(swapped.copy(), local.kps)
+                    enhanced = self.enh_worker.result
+                    if enhanced is LatestWorker.UNSET or enhanced is None:
+                        sharpen_region(swapped, bbox, self.cfg["sharpen"])
+                    else:
+                        paste_enhanced(swapped, enhanced, local.kps, self.cfg["enhance_strength"])
+                else:
+                    enhance_face(self.enhancer, swapped, local.kps, self.cfg["enhance_strength"])
             else:
                 sharpen_region(swapped, bbox, self.cfg["sharpen"])
+            if self.cfg["occlusion"]:  # last: put things that are in front of the face back in front
+                alpha = occlusion_alpha(crop, local.kps, self.cm_state)
+                swapped = cv2.blendLinear(swapped, np.ascontiguousarray(crop), alpha, 1 - alpha)
             out = frame.copy()  # the camera frame may be handed out twice, so never edit it in place
             out[y1:y2, x1:x2] = swapped
             return out, out
@@ -810,6 +1095,9 @@ class App:
         self.root = tk.Tk()
         self.root.title("Face Swap Filter")
         self.root.resizable(False, False)
+        self.palette = extras.apply_theme(self.root, self.cfg["theme"], self.cfg["large_text"])
+        self.faces_win = self.faces_tree = None
+        self.thumbs = []
         tabs = ttk.Notebook(self.root)
         tabs.pack(fill="both", expand=True, padx=8, pady=8)
         main, sets = ttk.Frame(tabs, padding=8), ttk.Frame(tabs, padding=8)
@@ -828,6 +1116,278 @@ class App:
             threading.Thread(target=self.check_update, daemon=True).start()
         if self.cfg["auto_start"]:
             self.root.after(800, self.auto_start)
+        if not self.cfg["setup_done"]:
+            self.root.after(600, self.first_run)
+
+    def restyle(self):
+        """Apply the theme and text size from the settings, live."""
+        self.palette = extras.apply_theme(self.root, self.cfg["theme"], self.cfg["large_text"])
+        if self.faces_win and self.faces_win.winfo_exists():
+            self.faces_win.configure(bg=self.palette["bg"])
+
+    def show_text(self, title, text):
+        """A small read-only window for longer messages."""
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.configure(bg=self.palette["bg"])
+        box = tk.Text(win, width=78, height=min(22, text.count("\n") + 2), wrap="word", bg=self.palette["field"],
+                      fg=self.palette["fg"], relief="flat", padx=10, pady=8, font=("Consolas", 10))
+        box.insert("1.0", text)
+        box.config(state="disabled")
+        box.pack(padx=8, pady=8)
+        ttk.Button(win, text="Close", command=win.destroy).pack(pady=(0, 8))
+        return win
+
+    # --- System check and first run
+    def show_system_check(self):
+        items = extras.system_check(
+            {"swapper": SWAPPER_PATH, "enhancer": ENHANCER_PATH, "detector": Path.home() / ".insightface" / "models" / "buffalo_l"},
+            onnxruntime.get_available_providers(), [n for _, n in self.cams], has_obs(), FACES_DIR)
+        self.show_text("System check", extras.format_check(items))
+
+    def first_run(self):
+        self.show_system_check()  # only once: what is ready, what is missing, how to fix it
+        self.cfg["setup_done"] = True
+        self.persist()
+
+    # --- Camera probe and auto-tune (both take a few seconds, so they run in a thread)
+    def probe_camera(self):
+        if self.engine:
+            self.msg.set("Stop the swap first: the camera is in use.")
+            return
+        idx = self.cams[self.cam.current()][0]
+        self.msg.set("Probing the camera (about 10 seconds)...")
+        threading.Thread(target=self._probe_camera, args=(idx,), daemon=True).start()
+
+    def _probe_camera(self, idx):
+        try:
+            caps = extras.probe_camera(lambda: cv2.VideoCapture(idx, cv2.CAP_DSHOW))
+        except Exception as e:
+            self.last_error = traceback.format_exc()
+            self.set_status(f"Camera probe failed: {e}")
+            return
+
+        def done():
+            self.cfg["camera_caps"][str(idx)] = caps
+            self.persist()
+            if not caps:
+                self.show_text("Camera probe", "The camera did not deliver any picture. Is another app using it?")
+                return
+            lines = [f"{size:>10}  ->  {fps:g} fps" for size, fps in caps.items()]
+            size, fps = extras.best_mode(caps, self.cfg["size"], self.cfg["fps"])
+            lines.append("")
+            lines.append(f"Your settings ask for {self.cfg['size']} at {self.cfg['fps']} fps." if (size, fps) == (self.cfg["size"], self.cfg["fps"])
+                         else f"Your settings ask for {self.cfg['size']} at {self.cfg['fps']} fps; this camera cannot, so the app will use {size} at {fps} fps.")
+            self.msg.set("Camera probe done.")
+            self.show_text("Camera probe", "What this camera really delivers:\n\n" + "\n".join(lines))
+
+        self.root.after(0, done)
+
+    def auto_tune(self):
+        if self.engine:
+            self.msg.set("Stop the swap first, then run auto-tune.")
+            return
+        self.msg.set("Auto-tune running (about 10 seconds)...")
+        threading.Thread(target=self._auto_tune, daemon=True).start()
+
+    def _auto_tune(self):
+        try:
+            m = measure_pipeline(self.cfg, self.set_status)
+            m["camera_caps"] = self.cfg["camera_caps"].get(str(self.cfg["camera"]), {})
+            picked = extras.pick_settings(m)
+        except Exception as e:
+            self.last_error = traceback.format_exc()
+            self.set_status(f"Auto-tune failed: {e}")
+            return
+
+        def ask():
+            self.msg.set("Auto-tune finished.")
+            if messagebox.askyesno("Auto-tune", extras.explain_tuning(m, picked) + "\n\nApply these settings?"):
+                self.cfg.update(picked)
+                self.sync_vars()
+                self.persist()
+                self.msg.set("Auto-tune settings applied. They take effect on the next Start.")
+
+        self.root.after(0, ask)
+
+    # --- Faces screen
+    def open_faces(self):
+        if self.faces_win and self.faces_win.winfo_exists():
+            self.faces_win.lift()
+            return
+        win = self.faces_win = tk.Toplevel(self.root)
+        win.title("Faces")
+        win.configure(bg=self.palette["bg"])
+        win.geometry("640x480")
+        self.faces_tree = tree = ttk.Treeview(win, columns=("photos", "consent"), style="Faces.Treeview", selectmode="browse")
+        tree.heading("#0", text="Face")
+        tree.heading("photos", text="Photos")
+        tree.heading("consent", text="Consent")
+        tree.column("#0", width=280)
+        tree.column("photos", width=80, anchor="center")
+        tree.column("consent", width=190, anchor="center")
+        tree.pack(fill="both", expand=True, padx=8, pady=8)
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=8)
+        for text, command in (("New face", self.face_new), ("Add photos", self.face_add), ("Take photo", self.face_camera),
+                              ("Rename", self.face_rename), ("Delete", self.face_delete)):
+            ttk.Button(bar, text=text, command=command).pack(side="left", expand=True, fill="x", padx=2)
+        bar2 = ttk.Frame(win)
+        bar2.pack(fill="x", padx=8, pady=(4, 0))
+        ttk.Button(bar2, text="Use this face", command=self.face_use).pack(side="left", expand=True, fill="x", padx=2)
+        ttk.Button(bar2, text="Open folder", command=lambda: os.startfile(FACES_DIR)).pack(side="left", expand=True, fill="x", padx=2)
+        ttk.Label(win, style="Muted.TLabel", wraplength=600, text=(
+            f"1 to {MAX_PHOTOS} clear photos per face, front-on plus a few angles. Only use faces of people who agreed: "
+            "you are asked to confirm once, the first time a face is started, and again if its photos change.")).pack(padx=8, pady=8)
+        self.refresh_faces_screen()
+
+    def _thumbnail(self, path, size=72):
+        try:
+            img = Image.open(path).convert("RGB")
+            img.thumbnail((size, size))
+        except Exception:  # unreadable or no photo yet: a grey square
+            img = Image.new("RGB", (size, size), (70, 70, 78))
+        return ImageTk.PhotoImage(img)
+
+    def refresh_faces_screen(self):
+        self.refresh_faces()  # the Main tab's drop-down
+        if not (self.faces_win and self.faces_win.winfo_exists()):
+            return
+        self.faces_tree.delete(*self.faces_tree.get_children())
+        self.thumbs = []
+        for face in extras.list_faces(FACES_DIR, has_consent):
+            self.thumbs.append(self._thumbnail(face["first"]))
+            self.faces_tree.insert("", "end", iid=face["name"], text="   " + face["name"], image=self.thumbs[-1],
+                                   values=(face["photos"], "given" if face["consent"] else "asked on first Start"))
+
+    def _selected_face(self):
+        sel = self.faces_tree.selection() if self.faces_tree else ()
+        if not sel:
+            messagebox.showinfo("Faces", "Pick a face in the list first.", parent=self.faces_win)
+            return None
+        return sel[0]
+
+    def face_new(self):
+        name = simpledialog.askstring("New face", "Name for the new face:", parent=self.faces_win)
+        if name:
+            try:
+                extras.create_face(FACES_DIR, name)
+            except ValueError as e:
+                messagebox.showerror("Faces", str(e), parent=self.faces_win)
+            self.refresh_faces_screen()
+
+    def face_add(self):
+        name = self._selected_face()
+        if not name:
+            return
+        paths = filedialog.askopenfilenames(parent=self.faces_win, title=f"Photos for {name}",
+                                            filetypes=[("Photos", "*.jpg *.jpeg *.png *.webp")])
+        if paths:
+            added, notes = extras.add_photos(FACES_DIR / name, paths, MAX_PHOTOS)
+            messagebox.showinfo("Faces", f"Added {len(added)} photo(s)." + ("\n\n" + "\n".join(notes) if notes else ""), parent=self.faces_win)
+            self.refresh_faces_screen()
+
+    def face_rename(self):
+        old = self._selected_face()
+        new = old and simpledialog.askstring("Rename", f"New name for '{old}':", initialvalue=old, parent=self.faces_win)
+        if not new or new == old:
+            return
+        try:
+            extras.rename_face(FACES_DIR, old, new)
+        except ValueError as e:
+            messagebox.showerror("Faces", str(e), parent=self.faces_win)
+            return
+        if old in self.cfg["presets"]:
+            self.cfg["presets"][new.strip()] = self.cfg["presets"].pop(old)
+        if self.cfg["face"] == old:
+            self.cfg["face"] = new.strip()
+        self.refresh_faces_screen()
+        self.face.set(self.cfg["face"])
+        self.persist()
+
+    def face_delete(self):
+        name = self._selected_face()
+        if not name:
+            return
+        count = sum(1 for _ in (FACES_DIR / name).iterdir())
+        if not messagebox.askyesno("Delete face", f"Delete '{name}' and its {count} file(s) permanently?\nThis cannot be undone.",
+                                   icon="warning", parent=self.faces_win):
+            return
+        extras.delete_face(FACES_DIR, name)
+        self.cfg["presets"].pop(name, None)
+        if self.face.get() == name:
+            self.face.set("")
+        self.refresh_faces_screen()
+        self.persist()
+
+    def face_use(self):
+        name = self._selected_face()
+        if name:
+            self.face.set(name)
+            self.apply_face_preset(name)
+            self.msg.set(f"Face '{name}' picked. Click Start.")
+
+    def face_camera(self):
+        name = self._selected_face()
+        if not name:
+            return
+        if self.engine:
+            messagebox.showinfo("Faces", "Stop the swap first: the camera is in use.", parent=self.faces_win)
+            return
+        cap = cv2.VideoCapture(self.cams[self.cam.current()][0], cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            messagebox.showerror("Faces", "Cannot open the camera.", parent=self.faces_win)
+            return
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        win = tk.Toplevel(self.faces_win)
+        win.title(f"Take photos for {name}")
+        win.configure(bg=self.palette["bg"])
+        label = tk.Label(win, bg="black")
+        label.pack(padx=8, pady=8)
+        info = ttk.Label(win, text="Face the camera in even light, then click Take photo. Turn a little between photos.")
+        info.pack()
+        state = {"frame": None, "alive": True}
+
+        def tick():
+            if not state["alive"]:
+                return
+            ok, frame = cap.read()
+            if ok:
+                state["frame"] = frame
+                h, w = frame.shape[:2]
+                shown = cv2.resize(cv2.flip(frame, 1), (480, max(1, 480 * h // w)))  # a mirror view feels natural; the saved photo is not flipped
+                label.photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(shown, cv2.COLOR_BGR2RGB)))
+                label.config(image=label.photo)
+            win.after(33, tick)
+
+        def take():
+            if state["frame"] is None:
+                return
+            folder = FACES_DIR / name
+            have = sum(1 for p in folder.iterdir() if p.suffix.lower() in extras.PHOTO_EXT)
+            if have >= MAX_PHOTOS:
+                info.config(text=f"That is the limit: {MAX_PHOTOS} photos per face.")
+                return
+            n = have + 1
+            while (folder / f"camera_{n}.jpg").exists():
+                n += 1
+            _, buf = cv2.imencode(".jpg", state["frame"], [cv2.IMWRITE_JPEG_QUALITY, 95])
+            (folder / f"camera_{n}.jpg").write_bytes(buf.tobytes())  # write_bytes: cv2.imwrite fails on non-English folder names
+            info.config(text=f"Saved camera_{n}.jpg ({have + 1}/{MAX_PHOTOS}).")
+            self.refresh_faces_screen()
+
+        def close():
+            state["alive"] = False
+            cap.release()
+            win.destroy()
+
+        row = ttk.Frame(win)
+        row.pack(fill="x", padx=8, pady=8)
+        ttk.Button(row, text="Take photo", command=take).pack(side="left", expand=True, fill="x", padx=2)
+        ttk.Button(row, text="Done", command=close).pack(side="left", expand=True, fill="x", padx=2)
+        win.protocol("WM_DELETE_WINDOW", close)
+        tick()
 
     # --- Tray
     def setup_tray(self):
@@ -878,8 +1438,9 @@ class App:
             self.face.set(self.cfg["face"])
         self.face.bind("<<ComboboxSelected>>", lambda e: self.apply_face_preset(self.face.get()))
         row = ttk.Frame(f)
-        ttk.Button(row, text="Refresh faces", command=self.refresh_faces).pack(side="left", expand=True, fill="x")
-        ttk.Button(row, text="Open faces folder", command=lambda: os.startfile(FACES_DIR)).pack(side="left", expand=True, fill="x")
+        ttk.Button(row, text="Faces...", command=self.open_faces).pack(side="left", expand=True, fill="x")
+        ttk.Button(row, text="Refresh", command=self.refresh_faces).pack(side="left", expand=True, fill="x")
+        ttk.Button(row, text="Open folder", command=lambda: os.startfile(FACES_DIR)).pack(side="left", expand=True, fill="x")
         self.btn = ttk.Button(f, text="Start", command=self.toggle)
         dbg = ttk.Button(f, text="Copy debug info", command=self.copy_debug)
         ctl = ttk.Frame(f)
@@ -893,82 +1454,56 @@ class App:
             wdg.pack(pady=3, fill="x")
         ttk.Label(f, textvariable=self.msg, wraplength=self.PREVIEW_W).pack(pady=3, fill="x")
         self.ver = tk.StringVar(value=f"Version {VERSION}")
-        ttk.Label(f, textvariable=self.ver, foreground="gray").pack(pady=(3, 0), fill="x")
+        ttk.Label(f, textvariable=self.ver, style="Muted.TLabel").pack(pady=(3, 0), fill="x")
         ttk.Button(f, text="Update now", command=self.update_now).pack(pady=3, fill="x")
 
-    # --- Settings tab
+    # --- Settings tabs (one table, SETTING_ROWS, drives the pages)
     def build_settings(self, f):
-        self.vars = {
-            "size": tk.StringVar(value=self.cfg["size"]),
-            "fps": tk.StringVar(value=str(self.cfg["fps"])),
-            "detect_samples": tk.StringVar(value=str(self.cfg["detect_samples"])),
-            "smooth_mode": tk.BooleanVar(value=self.cfg["smooth_mode"]),
-            "auto_downscale": tk.BooleanVar(value=self.cfg["auto_downscale"]),
-            "grace_seconds": tk.DoubleVar(value=self.cfg["grace_seconds"]),
-            "lost_face": tk.StringVar(value=self.cfg["lost_face"]),
-            "det_size": tk.StringVar(value=str(self.cfg["det_size"])),
-            "sharpen": tk.DoubleVar(value=self.cfg["sharpen"]),
-            "color_match": tk.DoubleVar(value=self.cfg["color_match"]),
-            "stabilize": tk.BooleanVar(value=self.cfg["stabilize"]),
-            "track_motion": tk.BooleanVar(value=self.cfg["track_motion"]),
-            "stability": tk.DoubleVar(value=self.cfg["stability"]),
-            "track_face": tk.BooleanVar(value=self.cfg["track_face"]),
-            "close_to_tray": tk.BooleanVar(value=self.cfg["close_to_tray"]),
-            "start_minimized": tk.BooleanVar(value=self.cfg["start_minimized"]),
-            "output_window": tk.BooleanVar(value=self.cfg["output_window"]),
-            "use_obs": tk.BooleanVar(value=self.cfg["use_obs"]),
-            "auto_start": tk.BooleanVar(value=self.cfg["auto_start"]),
-            "mirror": tk.BooleanVar(value=self.cfg["mirror"]),
-            "check_updates": tk.BooleanVar(value=self.cfg["check_updates"]),
-            "hotkey_next_face": tk.StringVar(value=self.cfg["hotkey_next_face"]),
-            "enhance": tk.BooleanVar(value=self.cfg["enhance"]),
-            "enhance_strength": tk.DoubleVar(value=self.cfg["enhance_strength"]),
-            "hotkey_swap": tk.StringVar(value=self.cfg["hotkey_swap"]),
-            "hotkey_raw": tk.StringVar(value=self.cfg["hotkey_raw"]),
-            "preview": tk.BooleanVar(value=self.cfg["preview"]),
-        }
-        v = self.vars
-        rows = [
-            ("Resolution (next Start)", ttk.Combobox(f, textvariable=v["size"], values=SIZES, state="readonly")),
-            ("Frame rate (next Start)", ttk.Combobox(f, textvariable=v["fps"], values=["24", "30", "60"], state="readonly")),
-            ("Landmark samples (steadier, 1-3)", ttk.Combobox(f, textvariable=v["detect_samples"], values=["1", "2", "3"], state="readonly")),
-            ("Smooth mode (needed for 60 fps)", ttk.Checkbutton(f, variable=v["smooth_mode"])),
-            ("Auto-lower resolution if slow", ttk.Checkbutton(f, variable=v["auto_downscale"])),
-            ("Hold last frame when face lost (s)", ttk.Spinbox(f, textvariable=v["grace_seconds"], from_=0, to=5, increment=0.1, width=6)),
-            ("When face stays lost", ttk.Combobox(f, textvariable=v["lost_face"], values=["raw", "black"], state="readonly")),
-            ("Detection size (next Start)", ttk.Combobox(f, textvariable=v["det_size"], values=["320", "480", "640"], state="readonly")),
-            ("Face sharpening (0 = off)", ttk.Spinbox(f, textvariable=v["sharpen"], from_=0, to=2, increment=0.1, width=6)),
-            ("Colour match to live face (0 = off)", ttk.Spinbox(f, textvariable=v["color_match"], from_=0, to=1, increment=0.1, width=6)),
-            ("Stabilize face (less shimmer)", ttk.Checkbutton(f, variable=v["stabilize"])),
-            ("Follow face every frame (flow)", ttk.Checkbutton(f, variable=v["track_motion"])),
-            ("Stability 0-1 (higher = steadier)", ttk.Spinbox(f, textvariable=v["stability"], from_=0, to=1, increment=0.1, width=6)),
-            ("Track the face (sharper, faster)", ttk.Checkbutton(f, variable=v["track_face"])),
-            ("Start on launch (last face)", ttk.Checkbutton(f, variable=v["auto_start"])),
-            ("Start hidden in the tray", ttk.Checkbutton(f, variable=v["start_minimized"])),
-            ("Close button hides to tray", ttk.Checkbutton(f, variable=v["close_to_tray"])),
-            ("Output window (share it in Discord)", ttk.Checkbutton(f, variable=v["output_window"])),
-            ("Also feed OBS Virtual Camera if installed", ttk.Checkbutton(f, variable=v["use_obs"])),
-            ("Mirror output (flip left-right)", ttk.Checkbutton(f, variable=v["mirror"])),
-            ("Check GitHub for updates on start", ttk.Checkbutton(f, variable=v["check_updates"])),
-            ("Face enhancer (slow, needs model)", ttk.Checkbutton(f, variable=v["enhance"])),
-            ("Enhancer strength (0-1)", ttk.Spinbox(f, textvariable=v["enhance_strength"], from_=0, to=1, increment=0.1, width=6)),
-            ("Hotkey: swap on/off", ttk.Entry(f, textvariable=v["hotkey_swap"], width=10)),
-            ("Hotkey: Raw Feed", ttk.Entry(f, textvariable=v["hotkey_raw"], width=10)),
-            ("Hotkey: next face", ttk.Entry(f, textvariable=v["hotkey_next_face"], width=10)),
-            ("Show preview (costs some fps)", ttk.Checkbutton(f, variable=v["preview"])),
+        self.vars, self.specs = {}, {s["key"]: s for s in SETTING_ROWS}
+        pages = ttk.Notebook(f)
+        pages.pack(fill="both", expand=True)
+        frames = {}
+        for title in ("Picture", "Stability", "App", "Tools"):
+            frames[title] = ttk.Frame(pages, padding=8)
+            pages.add(frames[title], text=title)
+        next_row = dict.fromkeys(frames, 0)
+        for spec in SETTING_ROWS:
+            page, key, o, value = frames[spec["page"]], spec["key"], spec["opts"], self.cfg[spec["key"]]
+            if spec["kind"] == "bool":
+                var = tk.BooleanVar(value=value)
+                widget = ttk.Checkbutton(page, variable=var)
+            elif spec["kind"] == "float":
+                var = tk.DoubleVar(value=value)
+                widget = ttk.Spinbox(page, textvariable=var, from_=o["lo"], to=o["hi"], increment=o["step"], width=6)
+            elif spec["kind"] == "choice":
+                var = tk.StringVar(value=str(value))
+                widget = ttk.Combobox(page, textvariable=var, values=[str(v) for v in o["values"]], state="readonly", width=10)
+            else:
+                var = tk.StringVar(value=str(value))
+                widget = ttk.Entry(page, textvariable=var, width=10)
+            self.vars[key] = var
+            r = next_row[spec["page"]]
+            next_row[spec["page"]] += 1
+            ttk.Label(page, text=spec["label"]).grid(row=r, column=0, sticky="w", pady=3)
+            widget.grid(row=r, column=1, sticky="e", padx=(12, 0))
+        self.build_tools(frames["Tools"])
+        ttk.Button(f, text="Save settings", command=self.apply_settings).pack(fill="x", pady=(6, 0))
+
+    def build_tools(self, f):
+        tools = [
+            ("Stable 24 fps preset", self.apply_stable_preset, "Sets frame rate, smoothing and tracking for the steadiest picture."),
+            ("Auto-tune for this PC", self.auto_tune, "A short test (about 20 s) that suggests resolution and frame rate for this computer."),
+            ("Probe camera", self.probe_camera, "Tests what the picked camera really delivers (about 10 s). Stop the swap first."),
+            ("System check", self.show_system_check, "What is ready and what is missing, in plain words."),
+            ("Faces...", self.open_faces, "Add, rename and delete faces; take photos with the camera."),
+            ("Save look as preset for this face", self.save_preset, "Keeps sharpening, colour, grain and enhancer settings for the picked face."),
+            ("Remove preset", self.clear_preset, ""),
         ]
-        for i, (label, wdg) in enumerate(rows):
-            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3)
-            wdg.grid(row=i, column=1, sticky="e", padx=(12, 0))
-        ttk.Label(f, text='"raw" shows your real face when the face stays lost. "black" hides it.', wraplength=330).grid(row=len(rows), column=0, columnspan=2, pady=6)
-        ttk.Button(f, text="Save settings", command=self.apply_settings).grid(row=len(rows) + 1, column=0, columnspan=2, sticky="ew")
-        ttk.Button(f, text="Stable 24 fps preset (steadiest picture)", command=self.apply_stable_preset).grid(
-            row=len(rows) + 4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        pre = ttk.Frame(f)
-        pre.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        ttk.Button(pre, text="Save look as preset for this face", command=self.save_preset).pack(side="left", expand=True, fill="x")
-        ttk.Button(pre, text="Remove preset", command=self.clear_preset).pack(side="left", expand=True, fill="x")
-        ttk.Label(f, text="A preset (sharpening, colour match, stabilize, enhancer) loads by itself when that face is picked.", wraplength=330).grid(row=len(rows) + 3, column=0, columnspan=2, pady=3)
+        f.columnconfigure(0, weight=1)
+        for i, (text, command, hint) in enumerate(tools):
+            ttk.Button(f, text=text, command=command).grid(row=2 * i, column=0, sticky="ew", pady=(6, 0))
+            if hint:
+                ttk.Label(f, text=hint, style="Muted.TLabel", wraplength=360).grid(row=2 * i + 1, column=0, sticky="w")
 
     def apply_stable_preset(self):
         self.cfg.update(STABLE_24)
@@ -979,9 +1514,8 @@ class App:
 
     # --- Presets (the "look" settings, remembered per face)
     def sync_vars(self):
-        for k, var in self.vars.items():
-            if k in self.cfg:
-                var.set(str(self.cfg[k]) if k in ("det_size", "fps", "detect_samples") else self.cfg[k])
+        for key, var in self.vars.items():
+            var.set(self.cfg[key] if self.specs[key]["kind"] in ("bool", "float") else str(self.cfg[key]))
 
     def save_preset(self):
         name = self.face.get()
@@ -1008,46 +1542,16 @@ class App:
             self.msg.set(f"Preset loaded for '{name}'.")
 
     def apply_settings(self):
-        v = self.vars
         try:
-            new = {
-                "size": v["size"].get(),
-                "fps": int(v["fps"].get()),
-                "detect_samples": min(3, max(1, int(v["detect_samples"].get()))),
-                "smooth_mode": v["smooth_mode"].get(),
-                "auto_downscale": v["auto_downscale"].get(),
-                "grace_seconds": max(0.0, float(v["grace_seconds"].get())),
-                "lost_face": v["lost_face"].get(),
-                "det_size": int(v["det_size"].get()),
-                "sharpen": max(0.0, float(v["sharpen"].get())),
-                "color_match": min(1.0, max(0.0, float(v["color_match"].get()))),
-                "stabilize": v["stabilize"].get(),
-                "track_motion": v["track_motion"].get(),
-                "stability": min(1.0, max(0.0, float(v["stability"].get()))),
-                "track_face": v["track_face"].get(),
-                "close_to_tray": v["close_to_tray"].get(),
-                "start_minimized": v["start_minimized"].get(),
-                "output_window": v["output_window"].get(),
-                "use_obs": v["use_obs"].get(),
-                "auto_start": v["auto_start"].get(),
-                "mirror": v["mirror"].get(),
-                "check_updates": v["check_updates"].get(),
-                "hotkey_next_face": v["hotkey_next_face"].get().strip().lower(),
-                "enhance": v["enhance"].get(),
-                "enhance_strength": min(1.0, max(0.0, float(v["enhance_strength"].get()))),
-                "hotkey_swap": v["hotkey_swap"].get().strip().lower(),
-                "hotkey_raw": v["hotkey_raw"].get().strip().lower(),
-                "preview": v["preview"].get(),
-            }
-            for k in ("hotkey_swap", "hotkey_raw", "hotkey_next_face"):
-                keyboard.parse_hotkey(new[k])  # raises ValueError on a bad key name
+            new = {key: parse_setting(spec, self.vars[key].get()) for key, spec in self.specs.items()}
         except (ValueError, tk.TclError) as e:
             messagebox.showerror("Settings", f"Invalid value: {e}")
             return False
         self.cfg.update(new)  # same dict the running Engine reads
+        self.restyle()
         self.bind_hotkeys()
         self.persist()
-        self.msg.set("Settings saved. Resolution and detection size apply on next Start.")
+        self.msg.set("Settings saved. Resolution, frame rate and detection size apply on next Start.")
         return True
 
     def persist(self):
