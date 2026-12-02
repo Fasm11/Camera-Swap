@@ -45,6 +45,9 @@ DEFAULTS = {
     "lost_face": "raw",  # what to send after the grace hold: "raw" or "black"
     "det_size": 320,  # bigger finds small/turned faces better, but is slower
     "sharpen": 0.5,  # unsharp strength on the swapped face (the swap model is 128px, so it is soft); 0 = off
+    "output_window": True,  # clean video-only window: share it in Discord with Share Your Screen (no driver needed)
+    "use_obs": True,  # also feed OBS Virtual Camera when OBS is installed; silently skipped if not
+    "auto_start": True,  # connect to the camera on launch with the last face (only if consent was already given)
     "mirror": False,  # flip the output left-right
     "check_updates": True,  # ask GitHub for the latest VERSION on start (the only network call the app makes itself)
     "hotkey_next_face": "f11",
@@ -285,7 +288,7 @@ class Engine:
         self.cam_index, self.source, self.status = cam_index, source, status
         self.cfg = cfg  # shared with the UI: grace, lost_face, preview apply live
         self.swap_on, self.raw_on = True, False
-        self.preview_frame, self.prev_kps = None, None
+        self.preview_frame, self.output_frame, self.prev_kps = None, None, None
         self.stop = threading.Event()
         # detection only: the swapper needs just the landmarks
         self.detector = FaceAnalysis(name="buffalo_l", allowed_modules=["detection"], providers=PROVIDERS)
@@ -294,8 +297,14 @@ class Engine:
         self.enhancer = (onnxruntime.InferenceSession(str(ENHANCER_PATH), providers=PROVIDERS)
                          if ENHANCER_PATH.exists() else None)
 
-    def open_cam(self, size_i):
-        return pyvirtualcam.Camera(*parse_size(SIZES[size_i]), 30, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
+    def try_open_cam(self, size_i):
+        """OBS Virtual Camera if wanted and installed, else None (no error: the output window still works)."""
+        if not self.cfg["use_obs"]:
+            return None
+        try:
+            return pyvirtualcam.Camera(*parse_size(SIZES[size_i]), 30, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
+        except RuntimeError:
+            return None
 
     def run(self):
         cap = cv2.VideoCapture(self.cam_index, cv2.CAP_DSHOW)
@@ -310,12 +319,7 @@ class Engine:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
         cap.set(cv2.CAP_PROP_FPS, 30)
-        try:
-            cam = self.open_cam(size_i)
-        except RuntimeError:
-            cap.release()
-            self.status("Virtual Camera failed. Open OBS, click Start Virtual Camera once, click Stop, close OBS, retry. See README.")
-            return
+        cam = self.try_open_cam(size_i)  # optional: the output window works without it
         last_good, last_good_t, ticks, ms = None, 0.0, [], 0.0
         reader = LatestFrame(cap)
         try:
@@ -332,24 +336,29 @@ class Engine:
                 out, swapped = self.process(frame, last_good, last_good_t)
                 if swapped is not None:
                     last_good, last_good_t = swapped, time.time()
-                cam.send(out)
+                if cam:
+                    cam.send(out)
+                self.output_frame = out
                 self.preview_frame = out if self.cfg["preview"] else None
                 ms = 0.9 * ms + 0.1 * (time.perf_counter() - t0) * 1000 if ms else (time.perf_counter() - t0) * 1000
                 ticks = (ticks + [time.time()])[-30:]
                 fps = (len(ticks) - 1) / (ticks[-1] - ticks[0]) if len(ticks) > 1 else 30
                 mode = "RAW" if self.raw_on else "swap" if self.swap_on else "BLACK"
                 note = "  (enhancer on but models/GFPGANv1.4.onnx is missing)" if self.cfg["enhance"] and not self.enhancer else ""
+                note += "" if cam else "  [output window only]"
                 self.status(f"{mode}  {fps:.0f} fps  {ms:.0f} ms/frame  {w}x{h}{note}")
                 if self.cfg["auto_downscale"] and len(ticks) == 30 and fps < MIN_FPS and size_i + 1 < len(SIZES):
                     size_i += 1
-                    cam.close()
-                    cam = self.open_cam(size_i)
+                    if cam:
+                        cam.close()
+                    cam = self.try_open_cam(size_i)
                     ticks = []
         finally:
-            self.preview_frame = None
+            self.preview_frame = self.output_frame = None
             reader.stop()
             cap.release()
-            cam.close()
+            if cam:
+                cam.close()
 
     def process(self, frame, last_good, last_good_t):
         """Return (frame to send, swapped frame to remember or None)."""
@@ -393,6 +402,7 @@ class App:
         self.engine = None
         self.last_status = self.last_error = ""
         self.recog, self.switching = None, False
+        self.out_win = self.out_label = None
         self.hotkeys = []
         self.root = tk.Tk()
         self.root.title("Face Swap Filter")
@@ -409,6 +419,15 @@ class App:
         self.tick_preview()
         if self.cfg["check_updates"]:
             threading.Thread(target=self.check_update, daemon=True).start()
+        if self.cfg["auto_start"]:
+            self.root.after(800, self.auto_start)
+
+    def auto_start(self):
+        """Connect right away with the last face, but never pop a consent question on launch."""
+        name = self.cfg["face"]
+        if name in self.face_names() and has_consent(FACES_DIR / name) and not self.engine:
+            self.face.set(name)
+            self.toggle()
 
     # --- Main tab
     def build_main(self, f):
@@ -448,6 +467,9 @@ class App:
             "sharpen": tk.DoubleVar(value=self.cfg["sharpen"]),
             "color_match": tk.DoubleVar(value=self.cfg["color_match"]),
             "stabilize": tk.BooleanVar(value=self.cfg["stabilize"]),
+            "output_window": tk.BooleanVar(value=self.cfg["output_window"]),
+            "use_obs": tk.BooleanVar(value=self.cfg["use_obs"]),
+            "auto_start": tk.BooleanVar(value=self.cfg["auto_start"]),
             "mirror": tk.BooleanVar(value=self.cfg["mirror"]),
             "check_updates": tk.BooleanVar(value=self.cfg["check_updates"]),
             "hotkey_next_face": tk.StringVar(value=self.cfg["hotkey_next_face"]),
@@ -467,6 +489,9 @@ class App:
             ("Face sharpening (0 = off)", ttk.Spinbox(f, textvariable=v["sharpen"], from_=0, to=2, increment=0.1, width=6)),
             ("Colour match to live face (0 = off)", ttk.Spinbox(f, textvariable=v["color_match"], from_=0, to=1, increment=0.1, width=6)),
             ("Stabilize face (less shimmer)", ttk.Checkbutton(f, variable=v["stabilize"])),
+            ("Start on launch (last face)", ttk.Checkbutton(f, variable=v["auto_start"])),
+            ("Output window (share it in Discord)", ttk.Checkbutton(f, variable=v["output_window"])),
+            ("Also feed OBS Virtual Camera if installed", ttk.Checkbutton(f, variable=v["use_obs"])),
             ("Mirror output (flip left-right)", ttk.Checkbutton(f, variable=v["mirror"])),
             ("Check GitHub for updates on start", ttk.Checkbutton(f, variable=v["check_updates"])),
             ("Face enhancer (slow, needs model)", ttk.Checkbutton(f, variable=v["enhance"])),
@@ -494,6 +519,9 @@ class App:
                 "sharpen": max(0.0, float(v["sharpen"].get())),
                 "color_match": min(1.0, max(0.0, float(v["color_match"].get()))),
                 "stabilize": v["stabilize"].get(),
+                "output_window": v["output_window"].get(),
+                "use_obs": v["use_obs"].get(),
+                "auto_start": v["auto_start"].get(),
                 "mirror": v["mirror"].get(),
                 "check_updates": v["check_updates"].get(),
                 "hotkey_next_face": v["hotkey_next_face"].get().strip().lower(),
@@ -571,8 +599,36 @@ class App:
         if is_newer(remote, VERSION):
             self.root.after(0, self.ver.set, f"Version {VERSION}. New version {remote.strip()} available: close the app and run update.bat")
 
+    # --- Output window (share this window in Discord: no camera driver needed)
+    def open_output(self):
+        if self.out_win or not self.cfg["output_window"]:
+            return
+        self.out_win = tk.Toplevel(self.root)
+        self.out_win.title("Face Swap Output")
+        self.out_win.geometry("960x540")
+        self.out_label = tk.Label(self.out_win, bg="black")
+        self.out_label.pack(fill="both", expand=True)
+        self.out_win.protocol("WM_DELETE_WINDOW", self.close_output)
+
+    def close_output(self):
+        if self.out_win:
+            self.out_win.destroy()
+        self.out_win = self.out_label = None
+
+    def tick_output(self, frame):
+        w, h = self.out_label.winfo_width(), self.out_label.winfo_height()
+        fh, fw = frame.shape[:2]
+        if w < 20 or h < 20:
+            return
+        scale = min(w / fw, h / fh)
+        small = cv2.resize(frame, (max(1, int(fw * scale)), max(1, int(fh * scale))))
+        self.out_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
+        self.out_label.config(image=self.out_photo)
+
     # --- Preview
     def tick_preview(self):
+        if self.out_win and self.engine and self.engine.output_frame is not None:
+            self.tick_output(self.engine.output_frame)
         frame = self.engine.preview_frame if self.engine else None
         if frame is not None:
             h, w = frame.shape[:2]
@@ -631,12 +687,14 @@ class App:
             return
         self.engine = eng
         self.root.after(0, lambda: self.btn.config(text="Stop", state="normal"))
+        self.root.after(0, self.open_output)
         try:
             eng.run()
         except Exception as e:  # a crash mid-run must show up in the window and the debug report
             self.last_error = traceback.format_exc()
             self.set_status(f"Error: {e}")
         self.engine = None
+        self.root.after(0, self.close_output)
         self.root.after(0, lambda: self.btn.config(text="Start", state="normal"))
 
     def quit(self):

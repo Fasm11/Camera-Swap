@@ -18,7 +18,7 @@ Write-Host "Using $py"
 
 # 2. OBS (provides the Virtual Camera driver)
 $obs = (Test-Path "$env:ProgramFiles\obs-studio") -or (Test-Path "${env:ProgramFiles(x86)}\obs-studio")
-if (-not $obs) { Write-Host "WARNING: OBS Studio not found. Install it from obsproject.com, or the Virtual Camera will not work." -ForegroundColor Yellow }
+if (-not $obs) { Write-Host "Note: OBS Studio not found. That is fine: share the app's Output window in Discord. Install OBS later only if you want a real camera in Discord." }
 
 # 3. Virtual environment and packages
 if (-not (Test-Path "$venv\Scripts\python.exe")) { & cmd /c "$py -m venv `"$venv`"" }

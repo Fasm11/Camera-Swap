@@ -174,6 +174,17 @@ def test_camera_list_hides_our_own_virtual_camera():
     assert not any("virtual camera" in n.lower() for n in names)
 
 
+def test_virtual_camera_is_optional(monkeypatch):
+    def no_obs(*a, **k):
+        raise RuntimeError("virtual camera output could not be started")
+
+    monkeypatch.setattr(app.pyvirtualcam, "Camera", no_obs)
+    on = type("E", (), {"cfg": {"use_obs": True}})()
+    off = type("E", (), {"cfg": {"use_obs": False}})()
+    assert app.Engine.try_open_cam(on, 0) is None  # OBS missing: no crash, window-only mode
+    assert app.Engine.try_open_cam(off, 0) is None
+
+
 def test_consent_resets_when_photos_change():
     with tempfile.TemporaryDirectory() as d:
         folder = Path(d)

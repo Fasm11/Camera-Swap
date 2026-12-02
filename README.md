@@ -1,18 +1,15 @@
 # Face Swap Filter
 
-Live camera in, your face swapped for a Target Face, out through a Virtual Camera that Discord can use.
+Live camera in, your face swapped for a Target Face, shown in a clean **Output window** that you share in Discord. No camera driver and no OBS needed.
 Personal use only: the insightface pretrained models are non-commercial. Only use faces of people who agreed.
 
 ## Install (Windows 10/11)
 
 1. Install [Python 3.12](https://www.python.org/downloads/). Tick "Add python.exe to PATH".
-2. Install [OBS Studio](https://obsproject.com/). It provides the virtual camera driver. Do not start OBS's own virtual camera.
-3. Put `inswapper_128.onnx` (sent to you separately) into the `models` folder.
-4. Double-click `install.bat`. It sets everything up (a few GB, a few minutes). An NVIDIA GPU is strongly recommended; without one it runs on CPU at a few fps.
+2. Put `inswapper_128.onnx` (sent to you separately) into the `models` folder.
+3. Double-click `install.bat`. It sets everything up (a few GB, a few minutes). An NVIDIA GPU is strongly recommended; without one it runs on CPU at a few fps.
 
-### If it says "Virtual Camera failed"
-
-OBS's camera driver is not registered yet. Open OBS once, click **Start Virtual Camera**, then **Stop Virtual Camera**, and close OBS completely. Run the app again. OBS must stay closed while the app runs.
+Optional: install [OBS Studio](https://obsproject.com/) if you want the swap to show up as a real camera named "OBS Virtual Camera" in Discord. The app feeds it automatically when OBS is installed (open OBS once, click Start Virtual Camera then Stop, close OBS, so its driver is registered). Without OBS, everything else works.
 
 ## Something broke?
 
@@ -25,12 +22,12 @@ Double-click `update.bat`. It downloads the latest version from GitHub and repla
 ## Use
 
 1. Make a folder `faces\<name>\` and put 1 to 10 photos of one person in it (front, plus sides if you have them). Each photo needs exactly one face the app can find. Blurry photos are accepted (you get a note), but sharper ones give a better likeness.
-2. Double-click `run.bat`. Pick the camera and face, click Start. Confirm consent once per folder. The first Start downloads more models.
-3. In Discord: Settings, Voice & Video, Camera: "OBS Virtual Camera".
+2. Double-click `run.bat`. Pick the camera and face, click Start. Confirm consent once per folder. The first Start downloads more models. After that, the app starts by itself on launch with your last face (turn off with **Start on launch**).
+3. In Discord, join a call and click **Share Your Screen**, then choose the window **"Face Swap Output"**. Friends see the swap. (Or, with OBS installed: Settings, Voice & Video, Camera: "OBS Virtual Camera".)
 4. **F9** swap on/off (off sends black). **F10** Raw Feed on/off. **F11** switches to the next face while running (only faces you have already started once, so consent is given). The same buttons are in the window. The camera list shows device names; OBS Virtual Camera is hidden so you cannot pick your own output.
 5. The window shows the version. On start it asks GitHub once if a newer `VERSION` exists and tells you to run `update.bat`. Turn that off with **Check GitHub for updates** in Settings.
 
-The **Settings** tab (saved in `settings.json`): resolution, auto-lower resolution below 15 fps, how long to hold the last frame when the face is lost, what to send after that (`raw` = your real face, `black` = hide it), detection size (bigger finds turned faces better but is slower), mirror output, hotkeys, and the preview. Resolution and detection size apply on the next Start.
+The **Settings** tab (saved in `settings.json`): resolution, auto-lower resolution below 15 fps, how long to hold the last frame when the face is lost, what to send after that (`raw` = your real face, `black` = hide it), detection size (bigger finds turned faces better but is slower), start on launch, the Output window, optional OBS feed, mirror output, hotkeys, and the preview. Resolution and detection size apply on the next Start.
 
 **Face enhancer (optional):** much sharper face, but it uses a lot of GPU and lowers fps. Put `GFPGANv1.4.onnx` into `models` (find it yourself, like `inswapper_128.onnx`; it is not bundled), restart the app, then tick **Face enhancer** in Settings. Use **Enhancer strength** to blend it in (0.6-0.9 looks natural). While it is on, plain sharpening is skipped. If it is ticked but the file is missing, the status line says so.
 
